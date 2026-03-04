@@ -1,0 +1,84 @@
+# Frontend:
+#   impl: SimpleO3
+#   clock_ratio: 8
+#   num_expected_insts: 500000
+#   traces: 
+#     - test_trace.trace
+
+#   Translation:
+#     impl: RandomTranslation
+#     max_addr:  2147483648
+              
+
+# MemorySystem:
+#   impl: GenericDRAM
+#   clock_ratio: 3
+
+#   DRAM:
+#     # impl: DDR4
+#     # org:
+#     #   preset: DDR4_8Gb_x8
+#     #   channel: 1
+#     #   rank: 2
+#     # timing:
+#     #   preset: DDR4_2400R 
+
+#     impl: HBM2
+#     org:
+#       preset: HBM2_8Gb
+#       channel: 1
+#       # rank: 2
+#     timing:
+#       preset: HBM2_2Gbps
+
+#   Controller:
+#     impl: Generic
+#     Scheduler:
+#       impl: FRFCFS
+#     RefreshManager:
+#       impl: AllBank
+#     RowPolicy:
+#       impl: ClosedRowPolicy
+#       cap: 4
+#     plugins:
+
+#   AddrMapper:
+#     impl: MOP4CLXOR
+
+
+Frontend:
+  impl: LoadStoreTrace
+  path: test_trace.trace
+  clock_ratio: 10
+
+  Translation:
+    impl: NoTranslation
+    max_addr: 2147483648
+              
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+  DRAM:
+    impl: HBM3
+    org:
+      preset: HBM3_4Gb
+      channel: 1
+    timing:
+      preset: HBM3_2Gbps
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    # plugins: []
+
+  AddrMapper:
+    impl: RoBaRaCoCh
+
+    

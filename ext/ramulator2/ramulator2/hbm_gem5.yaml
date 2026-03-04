@@ -1,0 +1,34 @@
+Frontend:
+  impl: GEM5
+  path: test_trace.trace
+  clock_ratio: 10
+
+  # Translation:
+  #   impl: NoTranslation
+  #   max_addr: 2147483648
+              
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+  DRAM:
+    impl: HBM3
+    org:
+      preset: HBM3_4Gb
+      channel: 1
+    timing:
+      preset: HBM3_2Gbps
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    # plugins: []
+
+  AddrMapper:
+    impl: RoBaRaCoCh
