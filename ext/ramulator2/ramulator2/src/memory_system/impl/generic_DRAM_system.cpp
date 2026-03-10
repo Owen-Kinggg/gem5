@@ -14,6 +14,7 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
     IDRAM*  m_dram;
     IAddrMapper*  m_addr_mapper;
     std::vector<IDRAMController*> m_controllers;
+    int m_controller_addr_idx = 0;
 
   public:
     int s_num_read_requests = 0;
@@ -27,7 +28,19 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
       m_dram = create_child_ifce<IDRAM>();
       m_addr_mapper = create_child_ifce<IAddrMapper>();
 
-      int num_channels = m_dram->get_level_size("channel");   
+      int num_channels = m_dram->get_level_size("channel");
+      if (num_channels > 0) {
+        m_controller_addr_idx = m_dram->m_levels("channel");
+      } else {
+        num_channels = m_dram->get_level_size("bank");
+        if (num_channels > 0) {
+          m_controller_addr_idx = m_dram->m_levels("bank");
+        }
+      }
+
+      if (num_channels <= 0) {
+        throw std::runtime_error("Failed to determine controller fanout level (channel/bank) for DRAM model.");
+      }
 
       // Create memory controllers
       for (int i = 0; i < num_channels; i++) {
@@ -49,7 +62,16 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
 
     bool send(Request req) override {
       m_addr_mapper->apply(req);
-      int channel_id = req.addr_vec[0];
+
+      if (m_controller_addr_idx < 0 || m_controller_addr_idx >= static_cast<int>(req.addr_vec.size())) {
+        return false;
+      }
+
+      int channel_id = req.addr_vec[m_controller_addr_idx];
+      if (channel_id < 0 || channel_id >= static_cast<int>(m_controllers.size())) {
+        return false;
+      }
+
       bool is_success = m_controllers[channel_id]->send(req);
 
       if (is_success) {

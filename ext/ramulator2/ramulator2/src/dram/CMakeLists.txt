@@ -6,6 +6,8 @@ target_sources(
   
   lambdas/preq.h  lambdas/rowhit.h  lambdas/rowopen.h lambdas/action.h lambdas/power.h
 
+  impl/SEDRAM.cpp
+  impl/3DDRAM.cpp
   impl/DDR3.cpp
   impl/DDR4.cpp
   impl/DDR4-VRR.cpp

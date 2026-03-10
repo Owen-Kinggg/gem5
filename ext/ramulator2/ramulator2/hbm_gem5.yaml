@@ -12,12 +12,12 @@ MemorySystem:
   impl: GenericDRAM
   clock_ratio: 1
   DRAM:
-    impl: HBM3
+    impl: SEDRAM
     org:
-      preset: HBM3_4Gb
-      channel: 1
+      preset: SEDRAM_8GB_64CH
+      channel: 64
     timing:
-      preset: HBM3_2Gbps
+      preset: SEDRAM_default
 
   Controller:
     impl: Generic

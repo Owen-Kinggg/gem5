@@ -25,7 +25,7 @@ system.cpu.interrupts[0].int_responder = system.membus.mem_side_ports
 
 # Ramulator2
 system.mem_ctrl = Ramulator2()
-system.mem_ctrl.config_path = "/home/wangzixuan/gem5/ext/ramulator2/ramulator2/hbm_gem5.yaml"  
+system.mem_ctrl.config_path = "/home/wangzixuan/gem5/ext/ramulator2/ramulator2/3ddram_gem5.yaml"  
 #system.mem_ctrl.addr_range = system.mem_ranges[0]
 
 # 在 membus 和 mem_ctrl 之间插一个 monitor（名字以你版本为准）

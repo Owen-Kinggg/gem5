@@ -1,0 +1,36 @@
+Frontend:
+  impl: GEM5
+  path: test_trace.trace
+  clock_ratio: 10
+
+  Translation:
+    impl: NoTranslation
+    max_addr: 33554432
+              
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+  DRAM:
+    impl: TDDRAM
+    org:
+      preset: TDDRAM_32MB_1B
+      channel: 1
+    timing:
+      preset: TDDRAM_default
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    # plugins: []
+
+  AddrMapper:
+    impl: ChRaBaRoCo
+
+    
