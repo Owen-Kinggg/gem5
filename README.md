@@ -33,6 +33,11 @@ system.mem_ctrl.config_path = "/home/wangzixuan/gem5/ext/ramulator2/ramulator2/3
 
 该代码仿真了一个单核的X86CPU，在主板上只留下了3DDRAM的接口，没有Cache,SRAM,NOC。运行了一个add加法程序
 
+## TODO
+
+* 填上3DDRAM的时序参数
+* 检测3DDRAM的可用带宽，使用ramulator2自带的检测脚本
+* 片上网络仿真，可用gem5的多核仿真，也可以加booksim
 
 
 
