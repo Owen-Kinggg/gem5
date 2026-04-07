@@ -7,39 +7,11 @@ class TDDRAM : public IDRAM, public Implementation {
   RAMULATOR_REGISTER_IMPLEMENTATION(IDRAM, TDDRAM, "TDDRAM", "TDDRAM 3D-Stacked DRAM Device Model")
 
   public:
-    /************************************************
-     *                Organization Presets
-     *
-     * 组织含义（对齐 Ramulator2 约定）：
-     *   density: 每个 *channel* 的容量（Mb）
-     *   dq:      数据位宽（bits）
-     *   count:   对应 m_levels 的各层级数量
-     *
-     * 你 v1 里强调“8GB + 64CH / 512CH”：
-     *   - 总容量 8GB = 64Gb = 65536Mb（全器件）
-     *   - Ramulator2 的 density 是 per-channel，所以这里做一个“总容量 / channel 数”的拆分：
-     *       64CH  -> 每通道 1Gb  -> 1024Mb
-     *       512CH -> 每通道 0.125Gb -> 128Mb
-     *
-     * 这是一种常见研究建模方式：保持总容量不变，扫 channel 并行度。
-     ***********************************************/
     inline static const std::map<std::string, Organization> org_presets = {
       //   name               density   DQ      Ba   Ro      Co
       {"TDDRAM_32MB_1B",    {256,     128,  {1,  1<<13,  1<<8}}},
     };
 
-    /************************************************
-     *                Timing Presets
-     *
-     * 你 v1 的关键差异是：
-     *   - rate=500（HBM 是 1000）
-     *   - refresh 相关（nRFC/nREFI1B/nXS）被显著缩小
-     *
-     * Ramulator2 这套 timing 字段与 HBM3.cpp 一致，我沿用同一组 timing 名称，
-     * 并提供一个“default”与一个“unlimit_bandwidth”（更激进的列命令间隔）。
-     *
-     * 注意：这些值更多是“研究型可跑的默认值”，不是 JEDEC 认证值。
-     ***********************************************/
     inline static const std::map<std::string, std::vector<int>> timing_presets = {
       //   name                    rate  nBL nCL nRCDRD nRCDWR nRP nRAS nRC nWR nRTPS nRTPL nCWL nCCDS nCCDL nRRDS nRRDL nWTRS nWTRL nRTW nFAW nRFC nRFCSB nREFI nREFISB nRREFD tCK_ps
       {"TDDRAM_default",         { 500,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   2,    4,    2,    4,    3,    6,    3,   15,  22,   22,   3900,  3900,   8,   2000}},
