@@ -14,7 +14,10 @@ class TDDRAM : public IDRAM, public Implementation {
 
     inline static const std::map<std::string, std::vector<int>> timing_presets = {
       //   name                    rate  nBL nCL nRCDRD nRCDWR nRP nRAS nRC nWR nRTPS nRTPL nCWL nCCDS nCCDL nRRDS nRRDL nWTRS nWTRL nRTW nFAW nRFC nRFCSB nREFI nREFISB nRREFD tCK_ps
-      {"TDDRAM_default",         { 500,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   2,    4,    2,    4,    3,    6,    3,   15,  22,   22,   3900,  3900,   8,   2000}},
+      {"TDDRAM_default",         { 500,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   2,    4,    2,    4,    3,    6,    3,   15,  22,   22,   3900,  3900,   8,   4000}},
+      // 25.6 GB/s per bank: 128-bit data path * 1.6 GT/s / 8.
+      // This matches the bandwidth of a 64-bit HBM pseudochannel at 3.2 GT/s.
+      {"TDDRAM_HBM_25p6GBps",    {1600,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   1,    2,    2,    3,    3,    4,    3,   15, 128,  128,   3900,  3900,   8,   1250}},
     };
 
     /************************************************
@@ -231,15 +234,6 @@ class TDDRAM : public IDRAM, public Implementation {
 
       int tCK_ps = int(1E6 / (m_timing_vals("rate") / 2.0));
       m_timing_vals("tCK_ps") = tCK_ps;
-
-      // —— refresh：给一个“与 v1 的 nRFC=22@500MT/s 相近”的默认（约 88ns）——
-      // 你若有更真实/更细的 TDDRAM 刷新模型，可直接改这里或通过 YAML 覆盖 nRFC/nREFI。
-      // tRFC (ns) -> nRFC (cycles)
-      const int tRFC_ns = 88;
-      //todo 
-      m_timing_vals("nRFC")   = JEDEC_rounding(tRFC_ns, tCK_ps);
-      m_timing_vals("nRFCSB") = m_timing_vals("nRFC");
-
 
       // overwrite with user provided (except rate, tCK)
       for (int i = 1; i < m_timings.size() - 1; i++) {

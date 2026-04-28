@@ -17,7 +17,7 @@ MemorySystem:
       preset: TDDRAM_32MB_1B
       channel: 1
     timing:
-      preset: TDDRAM_default
+      preset: TDDRAM_HBM_25p6GBps
 
   Controller:
     impl: Generic
@@ -32,5 +32,3 @@ MemorySystem:
 
   AddrMapper:
     impl: ChRaBaRoCo
-
-    

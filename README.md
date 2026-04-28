@@ -18,6 +18,24 @@ cd /ext/ramulator2/ramulator2
 ```
 该代码以简单的test_trace.trace为输入，建模3DDRAM的load和store行为
 
+### 3DDRAM单bank带宽测试
+测试trace在 `ext/ramulator2/ramulator2/3ddram_rowhit_1m.trace`，包含100万条同bank、同row的读请求：
+```sh
+cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
+./ramulator2 -f ./3ddram_ramulator2.yaml -p Frontend.path=./3ddram_rowhit_1m.trace
+```
+看输出里的 `total_num_read_requests` 和 `memory_system_cycles`。当前每个请求传输 `2 * 128 / 8 = 32B`，带宽约为：
+```text
+BW = total_num_read_requests * 32B / (memory_system_cycles * tCK)
+```
+
+### 单bank矩阵乘trace
+脚本会为 `m=1,n=1024,k=128`、`2B` 元素生成 `x*w=y` 的访问trace，并调用ramulator2：
+```sh
+cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
+./tools/3ddram_matmul_sim.py
+```
+默认假设 `W` 在3DDRAM、`X` 在本地、`Y` 写回3DDRAM；连续落在同一个32B burst的2B元素会合并成一次DRAM请求。输出里的 `latency_ns` 是 `memory_system_cycles * tCK`。
 
 ## gem5 + ramulator2联合仿真
 修改`my_test/run_ramulator2.py`的路径
@@ -35,9 +53,5 @@ system.mem_ctrl.config_path = "/home/wangzixuan/gem5/ext/ramulator2/ramulator2/3
 
 ## TODO
 
-* 填上3DDRAM的时序参数
-* 检测3DDRAM的可用带宽，使用ramulator2自带的检测脚本
 * 片上网络仿真，可用gem5的多核仿真，也可以加booksim
-
-
 
