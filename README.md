@@ -8,6 +8,8 @@
 conda create -n gem5 python=3.10 -y
 conda activate gem5
 pip install -r requirements.txt
+cd gem5
+scons build/X86/gem5.opt -j16
 ```
 
 
@@ -28,6 +30,29 @@ cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
 ```text
 BW = total_num_read_requests * 32B / (memory_system_cycles * tCK)
 ```
+
+### 128x128读延时
+单bank 25.6GB/s，读 `128*128*2B=32KiB`。按32B burst合并后是1024次读；row buffer按2KiB建模，所以访问16个row。
+
+```sh
+cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
+//生成trace
+python3 tools/3ddram_matmul_sim.py \
+  --m 1 --n 128 --k 128 --no-y-in-dram \
+  --row-bits 14 --col-bits 6 \
+  --trace /tmp/3ddram_128x128_read_2krow.trace \
+  --config 3ddram_ramulator2.yaml \
+  --ramulator ./build/ramulator2 \
+  --emit-only
+
+//使用trace
+
+./build/ramulator2 -f ./3ddram_ramulator2.yaml \
+  -p Frontend.path=/tmp/3ddram_128x128_read_2krow.trace \
+  -p MemorySystem.DRAM.org.row=16384 \
+  -p MemorySystem.DRAM.org.column=128
+```
+其中 `--emit-only` 只生成trace，不跑仿真。
 
 ### 单bank矩阵乘trace
 脚本会为 `m=1,n=1024,k=128`、`2B` 元素生成 `x*w=y` 的访问trace，并调用ramulator2：
@@ -54,4 +79,3 @@ system.mem_ctrl.config_path = "/home/wangzixuan/gem5/ext/ramulator2/ramulator2/3
 ## TODO
 
 * 片上网络仿真，可用gem5的多核仿真，也可以加booksim
-

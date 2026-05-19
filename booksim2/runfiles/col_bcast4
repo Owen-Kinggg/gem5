@@ -1,0 +1,39 @@
+// 4x4 mesh vertical broadcast phase for a column all-reduce.
+// The column root sends the reduced X[1,512] FP16 chunk back to the other PEs.
+
+topology = mesh;
+k = 4;
+n = 2;
+
+routing_function = dor;
+
+num_vcs = 8;
+vc_buf_size = 128;
+wait_for_tail_credit = 1;
+
+vc_allocator = islip;
+sw_allocator = islip;
+alloc_iters = 1;
+
+credit_delay = 2;
+routing_delay = 0;
+vc_alloc_delay = 1;
+sw_alloc_delay = 1;
+st_final_delay = 1;
+
+input_speedup = 1;
+output_speedup = 1;
+internal_speedup = 1.0;
+
+sim_type = batch;
+batch_size = 3;
+batch_count = 1;
+batch_sources = {4,5,6,7};
+max_outstanding_requests = 0;
+
+traffic = col_bcast({4,1});
+packet_size = 64;
+use_read_write = 0;
+
+include_queuing = 1;
+seed = 0;
