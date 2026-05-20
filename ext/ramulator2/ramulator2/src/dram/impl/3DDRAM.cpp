@@ -9,7 +9,7 @@ class TDDRAM : public IDRAM, public Implementation {
   public:
     inline static const std::map<std::string, Organization> org_presets = {
       //   name               density   DQ      Ba   Ro      Co
-      {"TDDRAM_32MB_1B",    {256,     128,  {1,  1<<13,  1<<8}}},
+      {"TDDRAM_32MB_1B",    {256,     128,  {1,  1<<14,  1<<7}}},
     };
 
     inline static const std::map<std::string, std::vector<int>> timing_presets = {

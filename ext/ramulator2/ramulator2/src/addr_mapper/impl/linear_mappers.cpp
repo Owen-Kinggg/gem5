@@ -132,13 +132,17 @@ class LinearMapperBase : public IAddrMapper {
         m_addr_bits[level] = calc_log2(count[level]);
       }
 
+      bool channel_falls_back_to_bank = false;
       m_ch_bits_idx  = find_level_idx({"channel", "ch"}, false);
       if (m_ch_bits_idx < 0) {
         // Some custom DRAM models (e.g., TDDRAM) use bank as the top-level dispatch dimension.
         m_ch_bits_idx = find_level_idx({"bank", "ba"});
+        channel_falls_back_to_bank = true;
       }
       m_ra_bits_idx  = find_level_idx({"rank", "ra"}, false);
-      m_ba_bits_idx  = find_level_idx({"bank", "ba"}, false);
+      m_ba_bits_idx = channel_falls_back_to_bank
+        ? -1
+        : find_level_idx({"bank", "ba"}, false);
       m_row_bits_idx = find_level_idx({"row", "ro"});
       m_col_bits_idx = find_level_idx({"column", "col", "co"});
 

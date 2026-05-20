@@ -33,26 +33,31 @@ BW = total_num_read_requests * 32B / (memory_system_cycles * tCK)
 
 ### 128x128读延时
 单bank 25.6GB/s，读 `128*128*2B=32KiB`。按32B burst合并后是1024次读；row buffer按2KiB建模，所以访问16个row。
-
 ```sh
-cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
-//生成trace
+cd /login_home/wangzixuan/gem5/ext/ramulator2/ramulator2
 python3 tools/3ddram_matmul_sim.py \
-  --m 1 --n 128 --k 128 --no-y-in-dram \
-  --row-bits 14 --col-bits 6 \
-  --trace /tmp/3ddram_128x128_read_2krow.trace \
-  --config 3ddram_ramulator2.yaml \
-  --ramulator ./build/ramulator2 \
-  --emit-only
-
-//使用trace
-
-./build/ramulator2 -f ./3ddram_ramulator2.yaml \
-  -p Frontend.path=/tmp/3ddram_128x128_read_2krow.trace \
-  -p MemorySystem.DRAM.org.row=16384 \
-  -p MemorySystem.DRAM.org.column=128
+      --m 1 --n 512 --k 512 --no-y-in-dram \
+      --bank-bits 4 \
+      --row-bits 14 --col-bits 6 \
+      --freq-mhz 800 \
+      --config ./3ddram_ramulator2.yaml
 ```
-其中 `--emit-only` 只生成trace，不跑仿真。
+NOTE：这里面的row-bits和col-bits是和gem5/ext/ramulator2/ramulator2/src/dram/impl/3DDRAM.cpp里面的对应：
+```
+inline static const std::map<std::string, Organization> org_presets = {
+  //   name               density   DQ      Ba   Ro      Co
+  {"TDDRAM_32MB_1B",    {256,     128,  {1,  1<<14,  1<<7}}},
+};
+```
+由于internal_prefetch_size = 2，所以实际可寻址 column bit 是6 bit
+
+频率和tCK_ps是有关系的
+```
+inline static const std::map<std::string, std::vector<int>> timing_presets = {
+  //   name                    rate  nBL nCL nRCDRD nRCDWR nRP nRAS nRC nWR nRTPS nRTPL nCWL nCCDS nCCDL nRRDS nRRDL nWTRS nWTRL nRTW nFAW nRFC nRFCSB nREFI nREFISB nRREFD tCK_ps
+  {"TDDRAM_HBM_25p6GBps",    {1600,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   1,    2,    2,    3,    3,    4,    3,   15, 128,  128,   3900,  3900,   8,   1250}},
+};
+```
 
 ### 单bank矩阵乘trace
 脚本会为 `m=1,n=1024,k=128`、`2B` 元素生成 `x*w=y` 的访问trace，并调用ramulator2：
