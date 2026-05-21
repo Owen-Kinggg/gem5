@@ -36,10 +36,11 @@ BW = total_num_read_requests * 32B / (memory_system_cycles * tCK)
 ```sh
 cd /login_home/wangzixuan/gem5/ext/ramulator2/ramulator2
 python3 tools/3ddram_matmul_sim.py \
-      --m 1 --n 512 --k 512 --no-y-in-dram \
-      --bank-bits 4 \
+      --m 1 --n 128 --k 128 --no-y-in-dram \
+      --bank-bits 0 \
       --row-bits 14 --col-bits 6 \
-      --freq-mhz 800 \
+      --dram-freq-mhz 800 \
+      --logic-freq-mhz 1000 \
       --config ./3ddram_ramulator2.yaml
 ```
 NOTE：这里面的row-bits和col-bits是和gem5/ext/ramulator2/ramulator2/src/dram/impl/3DDRAM.cpp里面的对应：
@@ -58,14 +59,6 @@ inline static const std::map<std::string, std::vector<int>> timing_presets = {
   {"TDDRAM_HBM_25p6GBps",    {1600,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   1,    2,    2,    3,    3,    4,    3,   15, 128,  128,   3900,  3900,   8,   1250}},
 };
 ```
-
-### 单bank矩阵乘trace
-脚本会为 `m=1,n=1024,k=128`、`2B` 元素生成 `x*w=y` 的访问trace，并调用ramulator2：
-```sh
-cd /home/wangzixuan/gem5/ext/ramulator2/ramulator2
-./tools/3ddram_matmul_sim.py
-```
-默认假设 `W` 在3DDRAM、`X` 在本地、`Y` 写回3DDRAM；连续落在同一个32B burst的2B元素会合并成一次DRAM请求。输出里的 `latency_ns` 是 `memory_system_cycles * tCK`。
 
 ## gem5 + ramulator2联合仿真
 修改`my_test/run_ramulator2.py`的路径

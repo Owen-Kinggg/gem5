@@ -17,7 +17,7 @@ class TDDRAM : public IDRAM, public Implementation {
       {"TDDRAM_default",         { 500,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   2,    4,    2,    4,    3,    6,    3,   15,  22,   22,   3900,  3900,   8,   4000}},
       // 25.6 GB/s per bank: 128-bit data path * 1.6 GT/s / 8.
       // This matches the bandwidth of a 64-bit HBM pseudochannel at 3.2 GT/s.
-      {"TDDRAM_HBM_25p6GBps",    {1600,   4,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   1,    2,    2,    3,    3,    4,    3,   15, 128,  128,   3900,  3900,   8,   1250}},
+      {"TDDRAM_HBM_25p6GBps",    {1600,   2,  7,   7,     7,    7,  17, 19,  8,   2,    3,   2,   1,    2,    2,    3,    3,    4,    3,   15, 128,  128,   3900,  3900,   8,   1250}},
     };
 
     /************************************************

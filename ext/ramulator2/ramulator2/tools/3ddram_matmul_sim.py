@@ -24,12 +24,17 @@ def parse_args():
     )
     parser.add_argument("--row-bits", type=int, default=13)
     parser.add_argument("--col-bits", type=int, default=7)
-    parser.add_argument("--tck-ns", type=float, default=1.25)
     parser.add_argument(
-        "--freq-mhz",
+        "--dram-freq-mhz",
         type=float,
-        default=None,
-        help="DRAM clock frequency in MHz. Overrides --tck-ns when set.",
+        default=800.0,
+        help="DRAM clock frequency in MHz. Determines tCK for converting Ramulator2 cycles to time.",
+    )
+    parser.add_argument(
+        "--logic-freq-mhz",
+        type=float,
+        default=1000.0,
+        help="Logic die clock frequency in MHz. Used to express latency in logic-die cycles.",
     )
     parser.add_argument(
         "--loop-order",
@@ -74,14 +79,12 @@ def parse_args():
     )
     parser.add_argument("--emit-only", action="store_true")
     args = parser.parse_args()
-    if args.freq_mhz is not None:
-        if args.freq_mhz <= 0:
-            parser.error("--freq-mhz must be positive.")
-        args.tck_ns = 1000.0 / args.freq_mhz
-    else:
-        if args.tck_ns <= 0:
-            parser.error("--tck-ns must be positive.")
-        args.freq_mhz = 1000.0 / args.tck_ns
+    if args.dram_freq_mhz <= 0:
+        parser.error("--dram-freq-mhz must be positive.")
+    if args.logic_freq_mhz <= 0:
+        parser.error("--logic-freq-mhz must be positive.")
+    args.dram_tck_ns = 1000.0 / args.dram_freq_mhz
+    args.logic_tck_ns = 1000.0 / args.logic_freq_mhz
     if args.bank_bits < 0:
         parser.error("--bank-bits must be non-negative.")
     if args.trace is None:
@@ -248,21 +251,21 @@ def main():
         print(stdout)
         raise RuntimeError("Could not parse memory_system_cycles from Ramulator output.")
 
-    latency_ns = cycles * args.tck_ns
+    latency_ns = cycles * args.dram_tck_ns
+    logic_cycles = latency_ns / args.logic_tck_ns
     print(f"ramulator_reads: {stats.get('total_num_read_requests', 'n/a')}")
     print(f"ramulator_writes: {stats.get('total_num_write_requests', 'n/a')}")
     print(f"memory_system_cycles: {cycles}")
-    print(f"clock: freq_mhz={args.freq_mhz:.3f} tck_ns={args.tck_ns:.6f}")
+    print(f"dram_clock: freq_mhz={args.dram_freq_mhz:.3f} tck_ns={args.dram_tck_ns:.6f}")
+    print(f"logic_clock: freq_mhz={args.logic_freq_mhz:.3f} tck_ns={args.logic_tck_ns:.6f}")
     print(f"latency_ns: {latency_ns:.3f}")
-    print(f"latency_us: {latency_ns / 1000.0:.6f}")
+    print(f"latency_logic_cycles: {logic_cycles:.1f}")
     print(
         "row_stats: "
         f"hits={stats.get('row_hits', 'n/a')} "
         f"misses={stats.get('row_misses', 'n/a')} "
         f"conflicts={stats.get('row_conflicts', 'n/a')}"
     )
-    if "avg_read_latency" in stats:
-        print(f"avg_read_latency_cycles: {stats['avg_read_latency']}")
 
 
 if __name__ == "__main__":
