@@ -40,6 +40,13 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
     void tick() {
       m_clk++;
 
+      // With one controller per bank, only bank zero injects the channel-wide
+      // all-bank refresh request. Other bank controllers observe shared DRAM
+      // state and timing through the same channel node.
+      if (m_ctrl->m_bank_id > 0) {
+        return;
+      }
+
       if (m_clk == m_next_refresh_cycle) {
         m_next_refresh_cycle += m_nrefi;
         for (int r = 0; r < m_num_ranks; r++) {

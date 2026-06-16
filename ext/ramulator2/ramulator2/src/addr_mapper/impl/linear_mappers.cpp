@@ -217,6 +217,41 @@ class RoBaRaCoCh final : public LinearMapperBase, public Implementation {
     }
 };
 
+class ChBaCoRo final : public LinearMapperBase, public Implementation {
+  RAMULATOR_REGISTER_IMPLEMENTATION(
+    IAddrMapper, ChBaCoRo, "ChBaCoRo",
+    "Interleaves sequential transactions across channels and banks, then columns.");
+
+  public:
+    void init() override { };
+
+    void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
+      LinearMapperBase::setup(frontend, memory_system);
+    }
+
+    void apply(Request& req) override {
+      req.addr_vec.assign(m_num_levels, -1);
+      Addr_t addr = req.addr >> m_tx_offset;
+
+      // Low to high address bits: channel, bank, column, row. This lets a
+      // sequential stream use all eight channels and all sixteen banks while
+      // retaining 2 KiB row locality within each bank.
+      std::vector<int> order = {
+        m_ch_bits_idx, m_ba_bits_idx, m_col_bits_idx, m_row_bits_idx
+      };
+      for (int idx : order) {
+        if (idx >= 0 && m_addr_bits[idx] > 0) {
+          req.addr_vec[idx] = slice_lower_bits(addr, m_addr_bits[idx]);
+        }
+      }
+      for (int i = 0; i < m_num_levels; i++) {
+        if (req.addr_vec[i] == -1) {
+          req.addr_vec[i] = 0;
+        }
+      }
+    }
+};
+
 class MOP4CLXOR final : public LinearMapperBase, public Implementation {
   RAMULATOR_REGISTER_IMPLEMENTATION(IAddrMapper, MOP4CLXOR, "MOP4CLXOR", "Applies a MOP4CLXOR mapping to the address.");
 

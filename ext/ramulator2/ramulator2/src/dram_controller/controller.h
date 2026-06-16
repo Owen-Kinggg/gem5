@@ -27,7 +27,9 @@ class IDRAMController : public Clocked<IDRAMController> {
     IRowPolicy*   m_rowpolicy = nullptr;
     std::vector<IControllerPlugin*> m_plugins;
 
+    int m_controller_id = -1;
     int m_channel_id = -1;
+    int m_bank_id = -1;
   public:
     /**
      * @brief       Send a request to the memory controller.

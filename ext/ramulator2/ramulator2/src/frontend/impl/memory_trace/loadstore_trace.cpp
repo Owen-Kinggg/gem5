@@ -23,6 +23,8 @@ class LoadStoreTrace : public IFrontEnd, public Implementation {
     size_t m_curr_trace_idx = 0;
 
     size_t m_trace_count = 0;
+    size_t m_completed_count = 0;
+    size_t m_requests_per_cycle = 1;
 
     Logger_t m_logger;
 
@@ -30,6 +32,9 @@ class LoadStoreTrace : public IFrontEnd, public Implementation {
     void init() override {
       std::string trace_path_str = param<std::string>("path").desc("Path to the load store trace file.").required();
       m_clock_ratio = param<uint>("clock_ratio").required();
+      m_requests_per_cycle = param<uint>("requests_per_cycle")
+        .desc("Maximum trace requests injected per frontend tick.")
+        .default_val(1);
 
       m_logger = Logging::create_logger("LoadStoreTrace");
       m_logger->info("Loading trace file {} ...", trace_path_str);
@@ -39,10 +44,18 @@ class LoadStoreTrace : public IFrontEnd, public Implementation {
 
 
     void tick() override {
-      const Trace& t = m_trace[m_curr_trace_idx];
-      bool request_sent = m_memory_system->send({t.addr, t.is_write ? Request::Type::Write : Request::Type::Read});
-      if (request_sent) {
-        m_curr_trace_idx = (m_curr_trace_idx + 1) % m_trace_length;
+      for (size_t issued = 0;
+           issued < m_requests_per_cycle && m_trace_count < m_trace_length;
+           issued++) {
+        const Trace& t = m_trace[m_curr_trace_idx];
+        auto callback = [this](Request&) { m_completed_count++; };
+        bool request_sent = m_memory_system->send(Request(
+          t.addr, t.is_write ? Request::Type::Write : Request::Type::Read,
+          0, callback));
+        if (!request_sent) {
+          break;
+        }
+        m_curr_trace_idx++;
         m_trace_count++;
       }
     };
@@ -95,7 +108,8 @@ class LoadStoreTrace : public IFrontEnd, public Implementation {
 
     // TODO: FIXME
     bool is_finished() override {
-      return m_trace_count >= m_trace_length; 
+      return m_trace_count >= m_trace_length &&
+             m_completed_count >= m_trace_length;
     };
 };
 

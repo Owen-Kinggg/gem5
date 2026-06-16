@@ -96,6 +96,21 @@ TrafficPattern * TrafficPattern::New(string const & pattern, int nodes,
   } else if(pattern_name == "background") {
     vector<int> excludes = tokenize_int(params[0]);
     result = new UniformBackgroundTrafficPattern(nodes, excludes);
+  } else if(pattern_name == "fixed") {
+    if(params.empty()) {
+      cout << "Error: Missing destination vector for fixed traffic pattern: "
+           << pattern << endl;
+      exit(-1);
+    }
+    vector<int> destinations;
+    if(params.size() == 1) {
+      destinations = tokenize_int(params[0]);
+    } else {
+      for(string const & param : params) {
+        destinations.push_back(atoi(param.c_str()));
+      }
+    }
+    result = new FixedTrafficPattern(nodes, destinations);
   } else if(pattern_name == "row_bcast") {
     int row_size = -1;
     if(params.empty()) {
@@ -122,6 +137,19 @@ TrafficPattern * TrafficPattern::New(string const & pattern, int nodes,
       row_size = atoi(params[0].c_str());
     }
     result = new RowMiddleBroadcastTrafficPattern(nodes, row_size);
+  } else if(pattern_name == "col_all_gather") {
+    int cols = -1;
+    if(params.empty()) {
+      if(config) {
+	cols = config->GetInt("k");
+      } else {
+	cout << "Error: Missing column count for column all-gather traffic pattern: " << pattern << endl;
+	exit(-1);
+      }
+    } else {
+      cols = atoi(params[0].c_str());
+    }
+    result = new ColumnAllGatherTrafficPattern(nodes, cols);
   } else if((pattern_name == "col_reduce") || (pattern_name == "col_bcast")) {
     int cols = -1;
     int root_row = -1;
@@ -534,6 +562,59 @@ int RowMiddleBroadcastTrafficPattern::dest(int source)
 
   assert(false);
   return row_start;
+}
+
+FixedTrafficPattern::FixedTrafficPattern(int nodes, vector<int> destinations)
+  : TrafficPattern(nodes), _destinations(destinations)
+{
+  if(static_cast<int>(_destinations.size()) != _nodes) {
+    cout << "Error: Fixed traffic pattern requires exactly one destination per node."
+         << endl;
+    exit(-1);
+  }
+  for(int destination : _destinations) {
+    if((destination < 0) || (destination >= _nodes)) {
+      cout << "Error: Fixed traffic pattern destination is outside the network."
+           << endl;
+      exit(-1);
+    }
+  }
+}
+
+int FixedTrafficPattern::dest(int source)
+{
+  assert((source >= 0) && (source < _nodes));
+  return _destinations[source];
+}
+
+ColumnAllGatherTrafficPattern::ColumnAllGatherTrafficPattern(int nodes, int cols)
+  : TrafficPattern(nodes), _cols(cols), _next(nodes, 0)
+{
+  int const rows = (_cols > 0) ? (_nodes / _cols) : 0;
+  if((_cols <= 0) || ((_nodes % _cols) != 0) || (rows <= 1)) {
+    cout << "Error: Column all-gather traffic pattern requires a valid column count "
+	 << "and at least two rows." << endl;
+    exit(-1);
+  }
+}
+
+void ColumnAllGatherTrafficPattern::reset()
+{
+  _next.assign(_nodes, 0);
+}
+
+int ColumnAllGatherTrafficPattern::dest(int source)
+{
+  assert((source >= 0) && (source < _nodes));
+
+  int const rows = _nodes / _cols;
+  int const source_row = source / _cols;
+  int const col = source % _cols;
+  int dest_row = _next[source]++ % (rows - 1);
+  if(dest_row >= source_row) {
+    ++dest_row;
+  }
+  return dest_row * _cols + col;
 }
 
 ColumnReduceTrafficPattern::ColumnReduceTrafficPattern(int nodes, int cols, int root_row)

@@ -98,7 +98,7 @@ int BatchTrafficManager::_IssuePacket( int source, int cl )
 	result = -1;
       }
     } else {
-      if((_packet_seq_no[source] < _batch_size) && 
+      if((_batch_packet_seq_no[cl][source] < _batch_size) &&
 	 ((_max_outstanding <= 0) || 
 	  (_requestsOutstanding[source] < _max_outstanding))) {
 	
@@ -109,7 +109,7 @@ int BatchTrafficManager::_IssuePacket( int source, int cl )
       }
     }
   } else { //normal
-    if((_packet_seq_no[source] < _batch_size) && 
+    if((_batch_packet_seq_no[cl][source] < _batch_size) &&
        ((_max_outstanding <= 0) || 
 	(_requestsOutstanding[source] < _max_outstanding))) {
       result = _GetNextPacketSize(cl);
@@ -117,6 +117,7 @@ int BatchTrafficManager::_IssuePacket( int source, int cl )
     }
   }
   if(result != 0) {
+    _batch_packet_seq_no[cl][source]++;
     _packet_seq_no[source]++;
   }
   return result;
@@ -133,6 +134,7 @@ bool BatchTrafficManager::_SingleSim( )
   int batch_index = 0;
   while(batch_index < _batch_count) {
     _packet_seq_no.assign(_nodes, 0);
+    _batch_packet_seq_no.assign(_classes, vector<int>(_nodes, 0));
     _last_id = -1;
     _last_pid = -1;
     _sim_state = running;
@@ -142,10 +144,12 @@ bool BatchTrafficManager::_SingleSim( )
     do {
       _Step();
       batch_complete = true;
-      for(int i = 0; i < _nodes; ++i) {
-	if(_IsBatchSource(i) && (_packet_seq_no[i] < _batch_size)) {
-	  batch_complete = false;
-	  break;
+      for(int c = 0; c < _classes && batch_complete; ++c) {
+	for(int i = 0; i < _nodes; ++i) {
+	  if(_IsBatchSource(i) && (_batch_packet_seq_no[c][i] < _batch_size)) {
+	    batch_complete = false;
+	    break;
+	  }
 	}
       }
       if(_sent_packets_out) {

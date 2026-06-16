@@ -15,6 +15,9 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
     IAddrMapper*  m_addr_mapper;
     std::vector<IDRAMController*> m_controllers;
     int m_controller_addr_idx = 0;
+    int m_bank_addr_idx = -1;
+    int m_banks_per_channel = 1;
+    bool m_fanout_by_bank = false;
 
   public:
     int s_num_read_requests = 0;
@@ -42,12 +45,35 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
         throw std::runtime_error("Failed to determine controller fanout level (channel/bank) for DRAM model.");
       }
 
+      std::string controller_level =
+        param<std::string>("controller_level").default_val("channel");
+      if (controller_level == "bank") {
+        if (m_dram->get_level_size("channel") <= 0 ||
+            m_dram->get_level_size("bank") <= 0) {
+          throw std::runtime_error("Bank-level controller fanout requires channel and bank levels.");
+        }
+        m_fanout_by_bank = true;
+        m_bank_addr_idx = m_dram->m_levels("bank");
+        m_banks_per_channel = m_dram->get_level_size("bank");
+      } else if (controller_level != "channel") {
+        throw std::runtime_error("controller_level must be channel or bank.");
+      }
+
       // Create memory controllers
-      for (int i = 0; i < num_channels; i++) {
-        IDRAMController* controller = create_child_ifce<IDRAMController>();
-        controller->m_impl->set_id(fmt::format("Channel {}", i));
-        controller->m_channel_id = i;
-        m_controllers.push_back(controller);
+      int controller_id = 0;
+      for (int channel = 0; channel < num_channels; channel++) {
+        int bank_count = m_fanout_by_bank ? m_banks_per_channel : 1;
+        for (int bank = 0; bank < bank_count; bank++) {
+          IDRAMController* controller = create_child_ifce<IDRAMController>();
+          controller->m_impl->set_id(
+            m_fanout_by_bank
+              ? fmt::format("Channel {} Bank {}", channel, bank)
+              : fmt::format("Channel {}", channel));
+          controller->m_controller_id = controller_id++;
+          controller->m_channel_id = channel;
+          controller->m_bank_id = m_fanout_by_bank ? bank : -1;
+          m_controllers.push_back(controller);
+        }
       }
 
       m_clock_ratio = param<uint>("clock_ratio").required();
@@ -68,11 +94,16 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
       }
 
       int channel_id = req.addr_vec[m_controller_addr_idx];
-      if (channel_id < 0 || channel_id >= static_cast<int>(m_controllers.size())) {
+      int controller_id = channel_id;
+      if (m_fanout_by_bank) {
+        int bank_id = req.addr_vec[m_bank_addr_idx];
+        controller_id = channel_id * m_banks_per_channel + bank_id;
+      }
+      if (controller_id < 0 || controller_id >= static_cast<int>(m_controllers.size())) {
         return false;
       }
 
-      bool is_success = m_controllers[channel_id]->send(req);
+      bool is_success = m_controllers[controller_id]->send(req);
 
       if (is_success) {
         switch (req.type_id) {

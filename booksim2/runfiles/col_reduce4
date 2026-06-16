@@ -32,7 +32,7 @@ batch_sources = {0,1,2,3,8,9,10,11,12,13,14,15};
 max_outstanding_requests = 0;
 
 traffic = col_reduce({4,1});
-packet_size = 64;
+packet_size = 8;
 use_read_write = 0;
 
 include_queuing = 1;

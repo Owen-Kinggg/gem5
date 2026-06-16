@@ -48,6 +48,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
 
     size_t s_read_latency = 0;
     float s_avg_read_latency = 0;
+    size_t s_write_latency = 0;
+    float s_avg_write_latency = 0;
 
 
   public:
@@ -78,36 +80,41 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       s_read_row_misses_per_core.resize(m_num_cores, 0);
       s_read_row_conflicts_per_core.resize(m_num_cores, 0);
 
-      register_stat(s_row_hits).name("row_hits_{}", m_channel_id);
-      register_stat(s_row_misses).name("row_misses_{}", m_channel_id);
-      register_stat(s_row_conflicts).name("row_conflicts_{}", m_channel_id);
-      register_stat(s_read_row_hits).name("read_row_hits_{}", m_channel_id);
-      register_stat(s_read_row_misses).name("read_row_misses_{}", m_channel_id);
-      register_stat(s_read_row_conflicts).name("read_row_conflicts_{}", m_channel_id);
-      register_stat(s_write_row_hits).name("write_row_hits_{}", m_channel_id);
-      register_stat(s_write_row_misses).name("write_row_misses_{}", m_channel_id);
-      register_stat(s_write_row_conflicts).name("write_row_conflicts_{}", m_channel_id);
+      register_stat(s_row_hits).name("row_hits_{}", m_controller_id);
+      register_stat(s_row_misses).name("row_misses_{}", m_controller_id);
+      register_stat(s_row_conflicts).name("row_conflicts_{}", m_controller_id);
+      register_stat(s_read_row_hits).name("read_row_hits_{}", m_controller_id);
+      register_stat(s_read_row_misses).name("read_row_misses_{}", m_controller_id);
+      register_stat(s_read_row_conflicts).name("read_row_conflicts_{}", m_controller_id);
+      register_stat(s_write_row_hits).name("write_row_hits_{}", m_controller_id);
+      register_stat(s_write_row_misses).name("write_row_misses_{}", m_controller_id);
+      register_stat(s_write_row_conflicts).name("write_row_conflicts_{}", m_controller_id);
 
       for (size_t core_id = 0; core_id < m_num_cores; core_id++) {
-        register_stat(s_read_row_hits_per_core[core_id]).name("read_row_hits_core_{}", core_id);
-        register_stat(s_read_row_misses_per_core[core_id]).name("read_row_misses_core_{}", core_id);
-        register_stat(s_read_row_conflicts_per_core[core_id]).name("read_row_conflicts_core_{}", core_id);
+        register_stat(s_read_row_hits_per_core[core_id]).name(
+          "read_row_hits_controller_{}_core_{}", m_controller_id, core_id);
+        register_stat(s_read_row_misses_per_core[core_id]).name(
+          "read_row_misses_controller_{}_core_{}", m_controller_id, core_id);
+        register_stat(s_read_row_conflicts_per_core[core_id]).name(
+          "read_row_conflicts_controller_{}_core_{}", m_controller_id, core_id);
       }
 
-      register_stat(s_num_read_reqs).name("num_read_reqs_{}", m_channel_id);
-      register_stat(s_num_write_reqs).name("num_write_reqs_{}", m_channel_id);
-      register_stat(s_num_other_reqs).name("num_other_reqs_{}", m_channel_id);
-      register_stat(s_queue_len).name("queue_len_{}", m_channel_id);
-      register_stat(s_read_queue_len).name("read_queue_len_{}", m_channel_id);
-      register_stat(s_write_queue_len).name("write_queue_len_{}", m_channel_id);
-      register_stat(s_priority_queue_len).name("priority_queue_len_{}", m_channel_id);
-      register_stat(s_queue_len_avg).name("queue_len_avg_{}", m_channel_id);
-      register_stat(s_read_queue_len_avg).name("read_queue_len_avg_{}", m_channel_id);
-      register_stat(s_write_queue_len_avg).name("write_queue_len_avg_{}", m_channel_id);
-      register_stat(s_priority_queue_len_avg).name("priority_queue_len_avg_{}", m_channel_id);
+      register_stat(s_num_read_reqs).name("num_read_reqs_{}", m_controller_id);
+      register_stat(s_num_write_reqs).name("num_write_reqs_{}", m_controller_id);
+      register_stat(s_num_other_reqs).name("num_other_reqs_{}", m_controller_id);
+      register_stat(s_queue_len).name("queue_len_{}", m_controller_id);
+      register_stat(s_read_queue_len).name("read_queue_len_{}", m_controller_id);
+      register_stat(s_write_queue_len).name("write_queue_len_{}", m_controller_id);
+      register_stat(s_priority_queue_len).name("priority_queue_len_{}", m_controller_id);
+      register_stat(s_queue_len_avg).name("queue_len_avg_{}", m_controller_id);
+      register_stat(s_read_queue_len_avg).name("read_queue_len_avg_{}", m_controller_id);
+      register_stat(s_write_queue_len_avg).name("write_queue_len_avg_{}", m_controller_id);
+      register_stat(s_priority_queue_len_avg).name("priority_queue_len_avg_{}", m_controller_id);
 
-      register_stat(s_read_latency).name("read_latency_{}", m_channel_id);
-      register_stat(s_avg_read_latency).name("avg_read_latency_{}", m_channel_id);
+      register_stat(s_read_latency).name("read_latency_{}", m_controller_id);
+      register_stat(s_avg_read_latency).name("avg_read_latency_{}", m_controller_id);
+      register_stat(s_write_latency).name("write_latency_{}", m_controller_id);
+      register_stat(s_avg_write_latency).name("avg_write_latency_{}", m_controller_id);
     };
 
     bool send(Request& req) override {
@@ -209,7 +216,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             req_it->depart = m_clk + m_dram->m_read_latency;
             pending.push_back(*req_it);
           } else if (req_it->type_id == Request::Type::Write) {
-            // TODO: Add code to update statistics
+            req_it->depart = m_clk + m_dram->m_timing_vals("nCWL") +
+                             m_dram->m_timing_vals("nBL");
+            pending.push_back(*req_it);
           }
           buffer->remove(req_it);
         } else {
@@ -302,9 +311,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         if (req.depart <= m_clk) {
           // Request received data from dram
           if (req.depart - req.arrive > 1) {
-            // Check if this requests accesses the DRAM or is being forwarded.
-            // TODO add the stats back
-            s_read_latency += req.depart - req.arrive;
+            if (req.type_id == Request::Type::Read) {
+              s_read_latency += req.depart - req.arrive;
+            } else if (req.type_id == Request::Type::Write) {
+              s_write_latency += req.depart - req.arrive;
+            }
           }
 
           if (req.callback) {
@@ -400,7 +411,12 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     }
 
     void finalize() override {
-      s_avg_read_latency = (float) s_read_latency / (float) s_num_read_reqs;
+      s_avg_read_latency = s_num_read_reqs == 0
+        ? 0.0f
+        : (float) s_read_latency / (float) s_num_read_reqs;
+      s_avg_write_latency = s_num_write_reqs == 0
+        ? 0.0f
+        : (float) s_write_latency / (float) s_num_write_reqs;
 
       s_queue_len_avg = (float) s_queue_len / (float) m_clk;
       s_read_queue_len_avg = (float) s_read_queue_len / (float) m_clk;

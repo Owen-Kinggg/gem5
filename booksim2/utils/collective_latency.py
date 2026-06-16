@@ -21,7 +21,9 @@ def packet_flits(elements, bitwidth, flit_width):
     return max(1, ceil_div(elements * bitwidth, flit_width))
 
 
-def mesh_config(array_size, batch_size, batch_sources, traffic, packet_size):
+def mesh_config(
+    array_size, batch_size, batch_sources, traffic, packet_size, flit_width
+):
     vc_buf_size = max(128, packet_size)
     return f"""topology = mesh;
 k = {array_size};
@@ -46,6 +48,7 @@ st_final_delay = 1;
 input_speedup = 1;
 output_speedup = 1;
 internal_speedup = 1.0;
+channel_width = {flit_width};
 
 sim_type = batch;
 batch_size = {batch_size};
@@ -123,6 +126,7 @@ def make_configs(args):
             batch_sources=x_sources,
             traffic=x_traffic,
             packet_size=x_flits,
+            flit_width=args.flit_width,
         ),
     )
     write_config(
@@ -133,6 +137,7 @@ def make_configs(args):
             batch_sources=reduce_sources,
             traffic=f"col_reduce({{{array_size},{root_row}}})",
             packet_size=y_flits,
+            flit_width=args.flit_width,
         ),
     )
     write_config(
@@ -143,6 +148,7 @@ def make_configs(args):
             batch_sources=root_sources,
             traffic=f"col_bcast({{{array_size},{root_row}}})",
             packet_size=y_flits,
+            flit_width=args.flit_width,
         ),
     )
 
@@ -168,7 +174,11 @@ def parse_args():
     parser.add_argument("--bitwidth", type=int, choices=[8, 16], required=True, help="数据位宽")
     parser.add_argument("--x-size", type=int, nargs=2, metavar=("X_ROWS", "X_COLS"), required=True)
     parser.add_argument("--w-size", type=int, nargs=2, metavar=("W_ROWS", "W_COLS"), required=True)
-    parser.add_argument("--flit-width", type=int, default=128, help="flit 宽度，默认 128 bit")
+    parser.add_argument("--flit-width", type=int, default=1024, help="flit 宽度，默认 1024 bit")
+    parser.add_argument(
+        "--noc-frequency-ghz", type=float, default=1.0,
+        help="NoC frequency in GHz, used to report bandwidth and time (default: 1.0)",
+    )
     parser.add_argument("--booksim", type=Path, default=ROOT / "src" / "booksim")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "runfiles" / "generated")
     return parser.parse_args()
@@ -178,6 +188,8 @@ def main():
     args = parse_args()
     if args.array_size <= 1:
         raise ValueError("--array-size 必须大于 1")
+    if args.flit_width <= 0 or args.noc_frequency_ghz <= 0:
+        raise ValueError("--flit-width and --noc-frequency-ghz must be positive")
     if not args.out_dir.is_absolute():
         args.out_dir = ROOT / args.out_dir
     if not args.booksim.is_absolute():
@@ -194,6 +206,9 @@ def main():
     print(f"  X 每行广播 chunk = {configs['x_chunk_shape']} -> {configs['x_flits']} flits")
     print(f"  Y 每列 all-reduce chunk = {configs['y_chunk_shape']} -> {configs['y_flits']} flits")
     print(f"  Y all-reduce root row = {configs['root_row']}")
+    bandwidth_gbps = args.flit_width * args.noc_frequency_ghz / 8
+    print(f"  单向单链路带宽 = {bandwidth_gbps:g} GB/s")
+    print(f"  双向聚合带宽   = {2 * bandwidth_gbps:g} GB/s")
 
     print()
     x_latency, _ = run_booksim(args.booksim, configs["x_config"])

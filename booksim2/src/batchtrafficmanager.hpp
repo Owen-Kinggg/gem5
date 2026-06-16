@@ -45,6 +45,7 @@ protected:
   int _last_id;
   int _last_pid;
   set<int> _batch_sources;
+  vector<vector<int> > _batch_packet_seq_no;
 
   Stats * _batch_time;
   double _overall_min_batch_time;

@@ -1,0 +1,8 @@
+scope,tp_local_matrix,per_pe_matrix,compute_us,communication_us,dram_load_us,dram_store_us
+GQA QK^T,"Q[16,8,1,128] x K_cache[16,1,1024,128]",8 heads x 1024 dot(128),0.08,0.0,0.26,0.0
+Softmax,"scores[16,8,1024]",8 heads x 8 tiles x 128 tokens,0.0031249999999999997,0.0,0.0,0.0
+GQA AV,"P[16,8,1,1024] x V_cache[16,1,1024,128]",8 heads x 1024 weighted values(128),0.08,0.0,0.26,0.0
+Tile Attention,"[16,8] heads, history 1024","batch item local K/V cache [1024,128]",0.163125,0.0,0.458,0.0
+Attention output redistribution,"[16,1024] batch-sharded -> 4 chunks [16,256]","send 4 chunks of [256] then row-broadcast [16,256]",0.0,0.49,0.0,0.0
+Output projection,"[16,1024]x[1024,8192]","[16,256]x[256,2048]",0.64,6.18,0.854,0.158
+MHA + OProj,"history 1024, local heads 8/1",single batch item attention + Fig.11 output GEMM tile,0.803125,6.67,1.312,0.158

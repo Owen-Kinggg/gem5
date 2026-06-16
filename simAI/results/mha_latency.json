@@ -1,0 +1,228 @@
+{
+  "dimensions": {
+    "batch": 16,
+    "input_length": 1024,
+    "hidden_size": 8192,
+    "q_heads_per_tp": 8,
+    "kv_heads_per_tp": 1,
+    "local_attention_dim": 1024,
+    "output_projection_weight_tp": [
+      1024,
+      8192
+    ],
+    "output_projection_per_pe": [
+      16,
+      256,
+      2048
+    ]
+  },
+  "assumptions": {
+    "datatype": "BF16",
+    "pe_array": "4x4",
+    "macs_per_pe": 16384,
+    "compute_frequency_ghz": 1.0,
+    "compute_utilization": 0.8,
+    "noc_frequency_ghz": 1.0,
+    "noc_flit_width_bits": 1024,
+    "dram_tck_ns": 2.0,
+    "dram_burst_bytes": 32,
+    "attention_tile_tokens": 128,
+    "softmax_mac_equivalent_ops_per_score": 5.0
+  },
+  "table": [
+    {
+      "scope": "GQA QK^T",
+      "tp_local_matrix": "Q[16,8,1,128] x K_cache[16,1,1024,128]",
+      "per_pe_matrix": "8 heads x 1024 dot(128)",
+      "compute_us": 0.08,
+      "communication_us": 0.0,
+      "dram_load_us": 0.26,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Softmax",
+      "tp_local_matrix": "scores[16,8,1024]",
+      "per_pe_matrix": "8 heads x 8 tiles x 128 tokens",
+      "compute_us": 0.0031249999999999997,
+      "communication_us": 0.0,
+      "dram_load_us": 0.0,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "GQA AV",
+      "tp_local_matrix": "P[16,8,1,1024] x V_cache[16,1,1024,128]",
+      "per_pe_matrix": "8 heads x 1024 weighted values(128)",
+      "compute_us": 0.08,
+      "communication_us": 0.0,
+      "dram_load_us": 0.26,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Tile Attention",
+      "tp_local_matrix": "[16,8] heads, history 1024",
+      "per_pe_matrix": "batch item local K/V cache [1024,128]",
+      "compute_us": 0.163125,
+      "communication_us": 0.0,
+      "dram_load_us": 0.458,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Attention output redistribution",
+      "tp_local_matrix": "[16,1024] batch-sharded -> 4 chunks [16,256]",
+      "per_pe_matrix": "send 4 chunks of [256] then row-broadcast [16,256]",
+      "compute_us": 0.0,
+      "communication_us": 0.49,
+      "dram_load_us": 0.0,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Output projection",
+      "tp_local_matrix": "[16,1024]x[1024,8192]",
+      "per_pe_matrix": "[16,256]x[256,2048]",
+      "compute_us": 0.64,
+      "communication_us": 6.18,
+      "dram_load_us": 0.854,
+      "dram_store_us": 0.158
+    },
+    {
+      "scope": "MHA + OProj",
+      "tp_local_matrix": "history 1024, local heads 8/1",
+      "per_pe_matrix": "single batch item attention + Fig.11 output GEMM tile",
+      "compute_us": 0.803125,
+      "communication_us": 6.67,
+      "dram_load_us": 1.312,
+      "dram_store_us": 0.158
+    }
+  ],
+  "dram": [
+    {
+      "label": "mha_k_cache",
+      "operation": "load",
+      "bytes": 262144,
+      "requests": 8192,
+      "cycles": 130,
+      "latency_ns": 260.0,
+      "row_hits": 8064,
+      "row_misses": 128,
+      "row_conflicts": 0
+    },
+    {
+      "label": "mha_v_cache",
+      "operation": "load",
+      "bytes": 262144,
+      "requests": 8192,
+      "cycles": 130,
+      "latency_ns": 260.0,
+      "row_hits": 8064,
+      "row_misses": 128,
+      "row_conflicts": 0
+    },
+    {
+      "label": "mha_kv_cache",
+      "operation": "load",
+      "bytes": 524288,
+      "requests": 16384,
+      "cycles": 229,
+      "latency_ns": 458.0,
+      "row_hits": 16128,
+      "row_misses": 128,
+      "row_conflicts": 128
+    },
+    {
+      "label": "oproj_weight",
+      "operation": "load",
+      "bytes": 1048576,
+      "requests": 32768,
+      "cycles": 427,
+      "latency_ns": 854.0,
+      "row_hits": 32256,
+      "row_misses": 128,
+      "row_conflicts": 384
+    },
+    {
+      "label": "oproj_output",
+      "operation": "store",
+      "bytes": 65536,
+      "requests": 2048,
+      "cycles": 79,
+      "latency_ns": 158.0,
+      "row_hits": 1920,
+      "row_misses": 128,
+      "row_conflicts": 0
+    }
+  ],
+  "communication": {
+    "attention_to_output_projection": [
+      {
+        "label": "attn_to_oproj_chunk0",
+        "cycles": 70.0,
+        "latency_ns": 70.0,
+        "packet_flits": 4
+      },
+      {
+        "label": "attn_to_oproj_chunk1",
+        "cycles": 70.0,
+        "latency_ns": 70.0,
+        "packet_flits": 4
+      },
+      {
+        "label": "attn_to_oproj_chunk2",
+        "cycles": 70.0,
+        "latency_ns": 70.0,
+        "packet_flits": 4
+      },
+      {
+        "label": "attn_to_oproj_chunk3",
+        "cycles": 70.0,
+        "latency_ns": 70.0,
+        "packet_flits": 4
+      },
+      {
+        "label": "oproj_input_row_broadcast",
+        "cycles": 210.0,
+        "latency_ns": 210.0,
+        "packet_flits": 64
+      }
+    ],
+    "output_projection_output": [
+      {
+        "label": "oproj_output_x_reduce",
+        "cycles": 1546.0,
+        "latency_ns": 1546.0,
+        "packet_flits": 512
+      },
+      {
+        "label": "oproj_output_x_broadcast",
+        "cycles": 1550.0,
+        "latency_ns": 1550.0,
+        "packet_flits": 512
+      },
+      {
+        "label": "oproj_output_y_all_gather",
+        "cycles": 3084.0,
+        "latency_ns": 3084.0,
+        "packet_flits": 512
+      }
+    ]
+  },
+  "summary": {
+    "qk_compute_us": 0.08,
+    "softmax_compute_us": 0.0031249999999999997,
+    "av_compute_us": 0.08,
+    "attention_compute_us": 0.163125,
+    "attention_kv_dram_load_us": 0.458,
+    "attention_conservative_us": 0.621125,
+    "attention_streaming_us": 0.458,
+    "attention_kv_cache_bytes_per_pe": 524288,
+    "attention_tiles": 8,
+    "attention_to_oproj_communication_us": 0.49,
+    "oproj_weight_dram_load_us": 0.854,
+    "oproj_compute_us": 0.64,
+    "oproj_output_communication_us": 6.18,
+    "oproj_output_store_us": 0.158,
+    "oproj_conservative_us": 8.164,
+    "oproj_streaming_us": 7.6739999999999995,
+    "e2e_conservative_us": 8.785124999999999,
+    "e2e_streaming_us": 8.132
+  }
+}

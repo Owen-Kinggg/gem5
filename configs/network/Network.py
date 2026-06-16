@@ -81,7 +81,7 @@ def define_options(parser):
         "--link-width-bits",
         action="store",
         type=int,
-        default=128,
+        default=1024,
         help="width in bits for all links inside garnet.",
     )
     parser.add_argument(

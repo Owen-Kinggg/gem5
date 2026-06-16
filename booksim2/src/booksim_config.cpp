@@ -310,7 +310,7 @@ BookSimConfig::BookSimConfig( )
   _int_map["sim_power"] = 0;
   AddStrField("power_output_file","pwr_tmp");
   AddStrField("tech_file", "");
-  _int_map["channel_width"] = 128;
+  _int_map["channel_width"] = 1024;
   _int_map["channel_sweep"] = 0;
 
   //==================Network file===========================

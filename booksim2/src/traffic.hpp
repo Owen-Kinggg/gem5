@@ -130,6 +130,14 @@ public:
   virtual int dest(int source);
 };
 
+class FixedTrafficPattern : public TrafficPattern {
+private:
+  vector<int> _destinations;
+public:
+  FixedTrafficPattern(int nodes, vector<int> destinations);
+  virtual int dest(int source);
+};
+
 class RowBroadcastTrafficPattern : public TrafficPattern {
 private:
   int _row_size;
@@ -146,6 +154,16 @@ private:
   vector<int> _next;
 public:
   RowMiddleBroadcastTrafficPattern(int nodes, int row_size);
+  virtual void reset();
+  virtual int dest(int source);
+};
+
+class ColumnAllGatherTrafficPattern : public TrafficPattern {
+private:
+  int _cols;
+  vector<int> _next;
+public:
+  ColumnAllGatherTrafficPattern(int nodes, int cols);
   virtual void reset();
   virtual int dest(int source);
 };

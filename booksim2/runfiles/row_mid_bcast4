@@ -1,5 +1,5 @@
 // 4x4 mesh middle-out row broadcast for X[1,2048] split into 4 chunks of X[1,512].
-// Assumes FP16 elements and 128-bit flits: 512 * 16 / 128 = 64 flits.
+// Assumes FP16 elements and 1024-bit flits: 512 * 16 / 1024 = 8 flits.
 // For even row_size=4, the source is the right-middle node in each row: 2, 6, 10, 14.
 
 topology = mesh;
@@ -33,7 +33,7 @@ batch_sources = {2,6,10,14};
 max_outstanding_requests = 0;
 
 traffic = row_mid_bcast(4);
-packet_size = 64;
+packet_size = 8;
 use_read_write = 0;
 
 include_queuing = 1;
