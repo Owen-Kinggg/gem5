@@ -27,7 +27,8 @@
     "dram_tck_ns": 2.0,
     "dram_burst_bytes": 32,
     "attention_tile_tokens": 128,
-    "softmax_mac_equivalent_ops_per_score": 5.0
+    "softmax_mac_equivalent_ops_per_score": 5.0,
+    "layernorm_ops_per_element": 8.0
   },
   "table": [
     {
@@ -76,22 +77,49 @@
       "dram_store_us": 0.0
     },
     {
-      "scope": "Output projection",
+      "scope": "Output projection compute",
       "tp_local_matrix": "[16,1024]x[1024,8192]",
       "per_pe_matrix": "[16,256]x[256,2048]",
       "compute_us": 0.64,
-      "communication_us": 6.18,
+      "communication_us": 0.0,
       "dram_load_us": 0.854,
-      "dram_store_us": 0.158
+      "dram_store_us": 0.0
     },
     {
-      "scope": "MHA + OProj",
+      "scope": "Output projection reduce",
+      "tp_local_matrix": "partial hidden[16,8192] -> first row chunks",
+      "per_pe_matrix": "vertical reduce per output chunk [16,2048]",
+      "compute_us": 0.0,
+      "communication_us": 1.546,
+      "dram_load_us": 0.0,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "LayerNorm",
+      "tp_local_matrix": "hidden[16,8192] on first row",
+      "per_pe_matrix": "chunk [16,2048] + gamma/beta [2048]",
+      "compute_us": 0.02,
+      "communication_us": 0.04,
+      "dram_load_us": 0.136,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Output projection broadcast",
+      "tp_local_matrix": "norm hidden[16,8192] first row -> all rows",
+      "per_pe_matrix": "vertical broadcast chunk [16,2048]",
+      "compute_us": 0.0,
+      "communication_us": 1.554,
+      "dram_load_us": 0.0,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "MHA + OProj + LN",
       "tp_local_matrix": "history 1024, local heads 8/1",
-      "per_pe_matrix": "single batch item attention + Fig.11 output GEMM tile",
-      "compute_us": 0.803125,
-      "communication_us": 6.67,
-      "dram_load_us": 1.312,
-      "dram_store_us": 0.158
+      "per_pe_matrix": "single batch item attention + output GEMM + first-row LN",
+      "compute_us": 0.823125,
+      "communication_us": 3.63,
+      "dram_load_us": 1.448,
+      "dram_store_us": 0.0
     }
   ],
   "dram": [
@@ -140,13 +168,13 @@
       "row_conflicts": 384
     },
     {
-      "label": "oproj_output",
-      "operation": "store",
-      "bytes": 65536,
-      "requests": 2048,
-      "cycles": 79,
-      "latency_ns": 158.0,
-      "row_hits": 1920,
+      "label": "oproj_layernorm_gamma_beta",
+      "operation": "load",
+      "bytes": 8192,
+      "requests": 256,
+      "cycles": 68,
+      "latency_ns": 136.0,
+      "row_hits": 128,
       "row_misses": 128,
       "row_conflicts": 0
     }
@@ -184,23 +212,33 @@
         "packet_flits": 64
       }
     ],
-    "output_projection_output": [
+    "output_projection_reduce": [
       {
-        "label": "oproj_output_x_reduce",
+        "label": "oproj_output_reduce_to_first_row",
         "cycles": 1546.0,
         "latency_ns": 1546.0,
         "packet_flits": 512
+      }
+    ],
+    "output_projection_layernorm": [
+      {
+        "label": "oproj_layernorm_stats_reduce",
+        "cycles": 19.0,
+        "latency_ns": 19.0,
+        "packet_flits": 1
       },
       {
-        "label": "oproj_output_x_broadcast",
-        "cycles": 1550.0,
-        "latency_ns": 1550.0,
-        "packet_flits": 512
-      },
+        "label": "oproj_layernorm_stats_broadcast",
+        "cycles": 21.0,
+        "latency_ns": 21.0,
+        "packet_flits": 1
+      }
+    ],
+    "output_projection_broadcast": [
       {
-        "label": "oproj_output_y_all_gather",
-        "cycles": 3084.0,
-        "latency_ns": 3084.0,
+        "label": "oproj_layernorm_output_broadcast",
+        "cycles": 1554.0,
+        "latency_ns": 1554.0,
         "packet_flits": 512
       }
     ]
@@ -218,11 +256,15 @@
     "attention_to_oproj_communication_us": 0.49,
     "oproj_weight_dram_load_us": 0.854,
     "oproj_compute_us": 0.64,
-    "oproj_output_communication_us": 6.18,
-    "oproj_output_store_us": 0.158,
-    "oproj_conservative_us": 8.164,
-    "oproj_streaming_us": 7.6739999999999995,
-    "e2e_conservative_us": 8.785124999999999,
-    "e2e_streaming_us": 8.132
+    "oproj_reduce_communication_us": 1.546,
+    "oproj_layernorm_param_load_us": 0.136,
+    "oproj_layernorm_compute_us": 0.02,
+    "oproj_layernorm_communication_us": 0.04,
+    "oproj_layernorm_us": 0.196,
+    "oproj_broadcast_communication_us": 1.554,
+    "oproj_conservative_us": 5.28,
+    "oproj_streaming_us": 4.79,
+    "e2e_conservative_us": 5.901125,
+    "e2e_streaming_us": 5.248
   }
 }

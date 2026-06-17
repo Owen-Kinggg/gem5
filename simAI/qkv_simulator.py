@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 GEM5_ROOT = HERE.parent
 RAMULATOR_ROOT = GEM5_ROOT / "ext" / "ramulator2" / "ramulator2"
 BOOKSIM_ROOT = GEM5_ROOT / "booksim2"
+DEFAULT_MODEL_CONFIG = HERE / "config" / "llama2_70B.json"
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,34 @@ class CommResult:
 
 def ceil_div(a, b):
     return (a + b - 1) // b
+
+
+def load_model_config(path):
+    with path.open("r", encoding="utf-8") as config_file:
+        return json.load(config_file)
+
+
+def apply_model_config(args, *, include_attention=True, include_intermediate=False):
+    config = load_model_config(args.model_config)
+    fields = (("hidden_size", "hidden_size"),)
+    if include_attention:
+        fields += (
+            ("num_attention_heads", "num_attention_heads"),
+            ("num_key_value_heads", "num_kv_heads"),
+        )
+    if include_intermediate:
+        fields += (("intermediate_size", "intermediate_size"),)
+    for config_key, arg_name in fields:
+        if getattr(args, arg_name) is None:
+            try:
+                setattr(args, arg_name, int(config[config_key]))
+            except KeyError as exc:
+                raise KeyError(f"Model config {args.model_config} is missing {config_key}") from exc
+    if include_attention and args.head_dim is None:
+        if args.hidden_size % args.num_attention_heads:
+            raise ValueError("hidden_size must be divisible by num_attention_heads")
+        args.head_dim = args.hidden_size // args.num_attention_heads
+    args.model_name = config.get("_name_or_path", args.model_config.stem)
 
 
 def run_command(command, cwd):
@@ -215,18 +244,20 @@ def measure_q_communication(q_chunk_bytes, args, work_dir):
     reduce_sources = [node for node in range(16) if node // 4 != root_row]
     root_sources = [root_row * 4 + column for column in range(4)]
     all_sources = list(range(16))
+    q_row_group_bytes = q_chunk_bytes // 4
+    q_request_chunk_bytes = q_chunk_bytes // 16
     stages = [
         run_booksim_stage(
             "q_x_reduce", reduce_sources, f"col_reduce({{4,{root_row}}})",
             q_chunk_bytes, args, work_dir,
         ),
         run_booksim_stage(
-            "q_x_broadcast", root_sources, f"col_bcast({{4,{root_row}}})",
-            q_chunk_bytes, args, work_dir, batch_size=3,
+            "q_x_row_group_scatter", root_sources, f"col_bcast({{4,{root_row}}})",
+            q_row_group_bytes, args, work_dir, batch_size=3,
         ),
         run_booksim_stage(
-            "q_y_all_gather", all_sources, "row_bcast(4)",
-            q_chunk_bytes, args, work_dir, batch_size=3,
+            "q_y_request_gather", all_sources, "row_bcast(4)",
+            q_request_chunk_bytes, args, work_dir, batch_size=3,
         ),
     ]
     return stages
@@ -363,12 +394,13 @@ def write_outputs(args, dimensions, rows, dram_results, comm, summary):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-config", type=Path, default=DEFAULT_MODEL_CONFIG)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--tp", type=int, default=8)
-    parser.add_argument("--hidden-size", type=int, default=8192)
-    parser.add_argument("--num-attention-heads", type=int, default=64)
-    parser.add_argument("--num-kv-heads", type=int, default=8)
-    parser.add_argument("--head-dim", type=int, default=128)
+    parser.add_argument("--hidden-size", type=int, default=None)
+    parser.add_argument("--num-attention-heads", type=int, default=None)
+    parser.add_argument("--num-kv-heads", type=int, default=None)
+    parser.add_argument("--head-dim", type=int, default=None)
     parser.add_argument("--macs-per-pe", type=int, default=16384)
     parser.add_argument("--compute-frequency-ghz", type=float, default=1.0)
     parser.add_argument("--compute-utilization", type=float, default=0.8)
@@ -387,10 +419,13 @@ def parse_args():
 
 def main():
     args = parse_args()
-    for path_name in ("ramulator", "ramulator_config", "booksim", "work_dir", "output_dir"):
+    for path_name in (
+        "model_config", "ramulator", "ramulator_config", "booksim", "work_dir", "output_dir"
+    ):
         path = getattr(args, path_name)
         if not path.is_absolute():
             setattr(args, path_name, (HERE / path).resolve())
+    apply_model_config(args)
     if min(
         args.batch, args.tp, args.hidden_size, args.num_attention_heads,
         args.num_kv_heads, args.head_dim, args.macs_per_pe,

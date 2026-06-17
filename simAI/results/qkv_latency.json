@@ -56,7 +56,7 @@
       "tp_local_matrix": "[16,8192]x[8192,1024]",
       "per_pe_matrix": "[16,2048]x[2048,256]",
       "compute_us": 0.64,
-      "communication_us": 0.804,
+      "communication_us": 0.299,
       "dram_load_us": 0.854,
       "dram_store_us": 0.0
     },
@@ -83,7 +83,7 @@
       "tp_local_matrix": "[16,8192]x[8192,1280]",
       "per_pe_matrix": "[16,2048]x[2048,320]",
       "compute_us": 0.7999999999999999,
-      "communication_us": 2.458,
+      "communication_us": 1.953,
       "dram_load_us": 1.154,
       "dram_store_us": 0.03
     }
@@ -206,16 +206,16 @@
         "packet_flits": 64
       },
       {
-        "label": "q_x_broadcast",
-        "cycles": 206.0,
-        "latency_ns": 206.0,
-        "packet_flits": 64
+        "label": "q_x_row_group_scatter",
+        "cycles": 62.0,
+        "latency_ns": 62.0,
+        "packet_flits": 16
       },
       {
-        "label": "q_y_all_gather",
-        "cycles": 396.0,
-        "latency_ns": 396.0,
-        "packet_flits": 64
+        "label": "q_y_request_gather",
+        "cycles": 35.0,
+        "latency_ns": 35.0,
+        "packet_flits": 4
       }
     ],
     "k_or_v": [
@@ -306,13 +306,13 @@
     "input_and_weight_ready_us": 1.718,
     "projection_core_conservative_us": 2.518,
     "projection_core_optimistic_us": 1.554,
-    "q_communication_us": 0.804,
+    "q_communication_us": 0.299,
     "kv_communication_us": 0.1,
-    "communication_serial_us": 0.904,
-    "communication_overlap_us": 0.804,
+    "communication_serial_us": 0.399,
+    "communication_overlap_us": 0.299,
     "noc_unidirectional_bandwidth_gbps": 128.0,
-    "e2e_conservative_us": 3.4219999999999997,
-    "e2e_optimistic_us": 2.358,
+    "e2e_conservative_us": 2.917,
+    "e2e_optimistic_us": 1.853,
     "dram_effective_bandwidth_gbps": 1192.5961871750433,
     "dram_peak_bandwidth_gbps": 2048.0,
     "dram_bandwidth_efficiency": 0.5823223570190641,

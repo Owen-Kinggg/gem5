@@ -1,0 +1,166 @@
+{
+  "dimensions": {
+    "batch": 16,
+    "hidden_size": 8192,
+    "intermediate_size": 28672,
+    "tp": 8,
+    "local_intermediate": 3584,
+    "hidden_chunk": 2048,
+    "intermediate_chunk": 896,
+    "gate_up_weight_tp": [
+      8192,
+      3584
+    ],
+    "down_weight_tp": [
+      3584,
+      8192
+    ],
+    "gate_up_per_pe": [
+      16,
+      2048,
+      896
+    ],
+    "down_per_pe": [
+      16,
+      896,
+      2048
+    ]
+  },
+  "assumptions": {
+    "datatype": "BF16 activations/weights",
+    "pe_array": "4x4",
+    "macs_per_pe": 16384,
+    "compute_frequency_ghz": 1.0,
+    "compute_utilization": 0.8,
+    "noc_frequency_ghz": 1.0,
+    "noc_flit_width_bits": 1024,
+    "dram_tck_ns": 2.0,
+    "dram_burst_bytes": 32,
+    "swiglu_ops_per_element": 8.0
+  },
+  "table": [
+    {
+      "scope": "Gate + Up projection",
+      "tp_local_matrix": "2 x [16,8192]x[8192,3584]",
+      "per_pe_matrix": "2 x [16,2048]x[2048,896]",
+      "compute_us": 4.48,
+      "communication_us": 2.044,
+      "dram_load_us": 5.606,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "SwiGLU",
+      "tp_local_matrix": "gate/up [16,3584]",
+      "per_pe_matrix": "chunk [16,896]",
+      "compute_us": 0.00875,
+      "communication_us": 0.0,
+      "dram_load_us": 0.0,
+      "dram_store_us": 0.0
+    },
+    {
+      "scope": "Down projection",
+      "tp_local_matrix": "[16,3584]x[3584,8192]",
+      "per_pe_matrix": "[16,896]x[896,2048]",
+      "compute_us": 2.24,
+      "communication_us": 6.18,
+      "dram_load_us": 2.834,
+      "dram_store_us": 0.158
+    },
+    {
+      "scope": "FFN total",
+      "tp_local_matrix": "hidden 8192, local intermediate 3584",
+      "per_pe_matrix": "fused gate/up tile + down tile",
+      "compute_us": 6.728750000000001,
+      "communication_us": 8.224,
+      "dram_load_us": 8.44,
+      "dram_store_us": 0.158
+    }
+  ],
+  "dram": [
+    {
+      "label": "ffn_gate_up_weights",
+      "operation": "load",
+      "bytes": 7340032,
+      "requests": 229376,
+      "cycles": 2803,
+      "latency_ns": 5606.0,
+      "row_hits": 225792,
+      "row_misses": 128,
+      "row_conflicts": 3456
+    },
+    {
+      "label": "ffn_down_weight",
+      "operation": "load",
+      "bytes": 3670016,
+      "requests": 114688,
+      "cycles": 1417,
+      "latency_ns": 2834.0,
+      "row_hits": 112896,
+      "row_misses": 128,
+      "row_conflicts": 1664
+    },
+    {
+      "label": "ffn_down_output",
+      "operation": "store",
+      "bytes": 65536,
+      "requests": 2048,
+      "cycles": 79,
+      "latency_ns": 158.0,
+      "row_hits": 1920,
+      "row_misses": 128,
+      "row_conflicts": 0
+    }
+  ],
+  "communication": {
+    "gate_up_to_down": [
+      {
+        "label": "ffn_gate_up_horizontal_reduce",
+        "cycles": 1354.0,
+        "latency_ns": 1354.0,
+        "packet_flits": 448
+      },
+      {
+        "label": "down_input_row_broadcast",
+        "cycles": 690.0,
+        "latency_ns": 690.0,
+        "packet_flits": 224
+      }
+    ],
+    "down_output": [
+      {
+        "label": "ffn_down_output_x_reduce",
+        "cycles": 1546.0,
+        "latency_ns": 1546.0,
+        "packet_flits": 512
+      },
+      {
+        "label": "ffn_down_output_x_broadcast",
+        "cycles": 1550.0,
+        "latency_ns": 1550.0,
+        "packet_flits": 512
+      },
+      {
+        "label": "ffn_down_output_y_all_gather",
+        "cycles": 3084.0,
+        "latency_ns": 3084.0,
+        "packet_flits": 512
+      }
+    ]
+  },
+  "summary": {
+    "gate_up_weight_dram_load_us": 5.606,
+    "gate_up_compute_us": 4.48,
+    "gate_up_to_down_communication_us": 2.044,
+    "swiglu_compute_us": 0.00875,
+    "gate_up_total_conservative_us": 12.13875,
+    "gate_up_total_overlap_us": 12.13875,
+    "down_weight_dram_load_us": 2.834,
+    "down_compute_us": 2.24,
+    "down_output_communication_us": 6.18,
+    "down_output_store_us": 0.158,
+    "down_total_conservative_us": 11.254,
+    "down_total_overlap_us": 11.254,
+    "e2e_conservative_us": 23.39275,
+    "e2e_overlap_us": 21.34875
+  }
+}

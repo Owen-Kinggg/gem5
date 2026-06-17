@@ -14,7 +14,9 @@
 - 每个 PE 从本地 3DDRAM 流式读取自己的 K/V cache：`K[1024,128]` 和 `V[1024,128]`。Q 保持在片上，不额外从 DRAM 读取。
 - QK、softmax、AV 在每个 PE 内以 tile 流水执行。softmax 以每个 score 5 个 MAC-equivalent ops 计入计算时间；score/probability 不写回 DRAM。
 - Attention 输出初始为 batch-sharded 的 `[1,1024]`；随后按 Fig. 11 的 GEMM 输入布局转置为 4 个 `[16,256]` feature chunk，并沿 PE 行广播给 output projection。
-- Output projection 是 TP row-parallel 的本地 GEMM：`[16,1024] x [1024,8192] -> partial [16,8192]`，每 PE 计算 `[16,256] x [256,2048]`。本报告只统计单 TP device 内 4x4 PE 阵列延时，不包含 TP device 之间的最终 all-reduce。
+- Output projection 是 TP row-parallel 的本地 GEMM：`[16,1024] x [1024,8192] -> partial [16,8192]`，每 PE 计算 `[16,256] x [256,2048]`。
+- Output projection GEMM 后，每个 hidden chunk 沿**垂直方向** reduce 到第一行 PE；LayerNorm 按 Fig. 13(c) 在第一行 PE 之间沿**水平方向**做 stats reduce/broadcast；LayerNorm 后的 normalized hidden chunk 再沿**垂直方向** broadcast 到所有 PE，作为 FFN Gate/Up 的输入。
+- 本报告只统计单 TP device 内 4x4 PE 阵列延时，不包含 TP device 之间的最终 all-reduce。
 
 ## 延时结果
 
@@ -25,8 +27,11 @@
 | GQA AV | P[16,8,1,1024] x V_cache[16,1,1024,128] | 8 heads x 1024 weighted values(128) | 0.080000 | 0.000000 | 0.260000 | 0.000000 |
 | Tile Attention | [16,8] heads, history 1024 | batch item local K/V cache [1024,128] | 0.163125 | 0.000000 | 0.458000 | 0.000000 |
 | Attention output redistribution | [16,1024] batch-sharded -> 4 chunks [16,256] | send 4 chunks of [256] then row-broadcast [16,256] | 0.000000 | 0.490000 | 0.000000 | 0.000000 |
-| Output projection | [16,1024]x[1024,8192] | [16,256]x[256,2048] | 0.640000 | 6.180000 | 0.854000 | 0.158000 |
-| MHA + OProj | history 1024, local heads 8/1 | single batch item attention + Fig.11 output GEMM tile | 0.803125 | 6.670000 | 1.312000 | 0.158000 |
+| Output projection compute | [16,1024]x[1024,8192] | [16,256]x[256,2048] | 0.640000 | 0.000000 | 0.854000 | 0.000000 |
+| Output projection reduce | partial hidden[16,8192] -> first row chunks | vertical reduce per output chunk [16,2048] | 0.000000 | 1.546000 | 0.000000 | 0.000000 |
+| LayerNorm | hidden[16,8192] on first row | chunk [16,2048] + gamma/beta [2048] | 0.020000 | 0.040000 | 0.136000 | 0.000000 |
+| Output projection broadcast | norm hidden[16,8192] first row -> all rows | vertical broadcast chunk [16,2048] | 0.000000 | 1.554000 | 0.000000 | 0.000000 |
+| MHA + OProj + LN | history 1024, local heads 8/1 | single batch item attention + output GEMM + first-row LN | 0.823125 | 3.630000 | 1.448000 | 0.000000 |
 
 ## Overlap 与端到端
 
@@ -35,9 +40,11 @@
 - tile-attention 流水下界按 `max(KV load, compute)`：**0.458000 us**。
 - Attention 输出到 output projection 输入布局的 NoC 重排与 row broadcast：**0.490000 us**。
 - Output projection 数据/权重就绪时间为 `attention output redistribution + max(input row broadcast included, weight load)`，本模型中的 output projection 权重 load 为 **0.854000 us**，计算为 **0.640000 us**。
-- Output projection partial reduce/all-gather 通信：**6.180000 us**；final hidden store：**0.158000 us**。
-- 保守端到端：**8.785125 us**。
-- 流水/overlap 下界：**8.132000 us**。
+- Output projection 垂直 reduce 到第一行 PE：**1.546000 us**。
+- LayerNorm：gamma/beta load **0.136000 us**，stats 通信 **0.040000 us**，计算 **0.020000 us**。
+- Output projection/LayerNorm 后 normalized hidden 垂直 broadcast：**1.554000 us**。
+- 保守端到端：**5.901125 us**。
+- 流水/overlap 下界：**5.248000 us**。
 
 默认建议使用保守端到端作为当前 Step2 数字；流水下界用于观察 tile-attention 与权重/NoC overlap 的潜力。
 
@@ -45,7 +52,7 @@
 
 - KV cache 容量限制按需求暂不考虑；每 PE 本轮只读取一个 batch item 的本地 TP KV cache，共 **524288 bytes/PE**。
 - 由于 Llama2-70B 在 TP=8 下每 TP 只有 1 个 KV head，GQA 不需要在本 TP device 内复制 8 份 K/V cache；8 个 Q head 复用同一条 K/V stream。
-- Output projection 后，Megatron/Llama 常规 TP row-parallel 还需要跨 8 个 TP device all-reduce；当前仓库 Step1 只建模单 TP device 内 4x4 阵列，因此这里同样未把跨 device collective 计入端到端。
+- Output projection 后，Megatron/Llama 常规 TP row-parallel 还需要跨 8 个 TP device all-reduce；当前需求将其视为已完成，因此本模型从片内 output projection reduce 继续建模 LayerNorm 和 FFN 输入 broadcast，不计入跨 device collective。
 - Ramulator2 与 BookSim2 参数沿用 Step1：每 PE 8 channels、16 banks/channel、256-bit Column I/O、2 KiB row、500 MHz；NoC 为 1024-bit/cycle、1 GHz mesh。
 
 复现命令：`python3 mha_simulator.py`。
