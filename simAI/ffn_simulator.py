@@ -152,9 +152,7 @@ def write_outputs(args, dimensions, rows, dram_results, comm, summary):
         encoding="utf-8",
     )
 
-    md_path = args.output_dir / "FFN建模结果.md"
-    md_path.write_text(render_markdown(args, dimensions, rows, summary), encoding="utf-8")
-    return csv_path, json_path, md_path
+    return csv_path, json_path
 
 
 def render_markdown(args, dimensions, rows, summary):

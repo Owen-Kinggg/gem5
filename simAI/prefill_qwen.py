@@ -1,0 +1,1309 @@
+#!/usr/bin/env python3
+
+"""Model Qwen3-235B-A22B prefill with TP4 + EP4 on one 4x4 PE device."""
+
+import argparse
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from qkv_simulator import (
+    BOOKSIM_ROOT,
+    HERE,
+    RAMULATOR_ROOT,
+    ceil_div,
+    format_us,
+    load_model_config,
+    run_booksim_stage,
+    run_dram,
+    sum_latency,
+)
+
+
+DEFAULT_QWEN3_CONFIG = HERE / "config" / "qwen3.json"
+ELEM_BYTES = 2
+ACC_BYTES = 4
+
+
+@dataclass(frozen=True)
+class TileChoice:
+    stage: str
+    tile_m: int
+    tile_k: int
+    tiles: int
+    sram_bytes: int
+    streamed_bytes: int
+    compute_us: float
+    dram_load_us: float
+    pipelined_us: float
+    note: str
+
+
+def identity_destinations():
+    return list(range(16))
+
+
+def resolve_path(path, fallback_base=HERE):
+    path = Path(path)
+    if path.is_absolute():
+        return path
+    cwd_path = (Path.cwd() / path).resolve()
+    if cwd_path.exists():
+        return cwd_path
+    return (fallback_base / path).resolve()
+
+
+def measure_row_broadcast(label, chunk_bytes, args, work_dir):
+    return run_booksim_stage(
+        label,
+        [0, 4, 8, 12],
+        "row_bcast(4)",
+        chunk_bytes,
+        args,
+        work_dir,
+        batch_size=3,
+    )
+
+
+def measure_column_reduce(label, chunk_bytes, args, work_dir, root_row=0):
+    sources = [node for node in range(16) if node // 4 != root_row]
+    return run_booksim_stage(
+        label,
+        sources,
+        f"col_reduce({{4,{root_row}}})",
+        chunk_bytes,
+        args,
+        work_dir,
+    )
+
+
+def measure_column_broadcast(label, chunk_bytes, args, work_dir, root_row=0):
+    sources = [root_row * 4 + column for column in range(4)]
+    return run_booksim_stage(
+        label,
+        sources,
+        f"col_bcast({{4,{root_row}}})",
+        chunk_bytes,
+        args,
+        work_dir,
+        batch_size=3,
+    )
+
+
+def measure_kv_allgather_broadcast(label, slice_bytes, full_bytes, args, work_dir):
+    row_allgather = run_booksim_stage(
+        f"{label}_row_allgather",
+        [0, 1, 2, 3],
+        "row_bcast(4)",
+        slice_bytes,
+        args,
+        work_dir,
+        batch_size=3,
+    )
+    columns = run_booksim_stage(
+        f"{label}_columns",
+        [0, 1, 2, 3],
+        "col_bcast({4,0})",
+        full_bytes,
+        args,
+        work_dir,
+        batch_size=3,
+    )
+    return [row_allgather, columns]
+
+
+def measure_q_scatter(label, packet_bytes, args, work_dir):
+    stages = []
+    for wave in range(4):
+        destinations = identity_destinations()
+        for column in range(4):
+            destinations[column] = wave * 4 + column
+        stages.append(
+            run_booksim_stage(
+                f"{label}_wave{wave}",
+                [0, 1, 2, 3],
+                destinations,
+                packet_bytes,
+                args,
+                work_dir,
+            )
+        )
+    return stages
+
+
+def measure_all_to_left_edge(label, packet_bytes, args, work_dir):
+    destinations = identity_destinations()
+    for node in range(16):
+        destinations[node] = (node % 4) * 4
+    return run_booksim_stage(label, list(range(16)), destinations, packet_bytes, args, work_dir)
+
+
+def measure_moe_gate_up_to_down(label, intermediate_chunk_bytes, args, work_dir):
+    destinations = identity_destinations()
+    sources = []
+    for row in range(4):
+        root = row * 4
+        for column in range(1, 4):
+            node = row * 4 + column
+            sources.append(node)
+            destinations[node] = root
+    reduce_stage = run_booksim_stage(
+        f"{label}_gate_up_horizontal_reduce",
+        sources,
+        destinations,
+        2 * intermediate_chunk_bytes,
+        args,
+        work_dir,
+    )
+    broadcast_stage = measure_row_broadcast(
+        f"{label}_down_input_row_broadcast",
+        intermediate_chunk_bytes,
+        args,
+        work_dir,
+    )
+    return [reduce_stage, broadcast_stage]
+
+
+def display_width(value):
+    text = str(value)
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+    return width
+
+
+def pad_display(value, width, align="left"):
+    text = str(value)
+    padding = " " * max(0, width - display_width(text))
+    return padding + text if align == "right" else text + padding
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def fmt_value(value):
+    if isinstance(value, float):
+        return f"{value:.6f}"
+    return str(value)
+
+
+def render_table(rows, columns, headers=None, right_align=None):
+    if not rows:
+        return ""
+    headers = headers or {column: column for column in columns}
+    right_align = set(right_align or [])
+    table_rows = []
+    for row in rows:
+        table_rows.append({column: fmt_value(row.get(column, "")) for column in columns})
+    widths = {}
+    for column in columns:
+        widths[column] = display_width(headers.get(column, column))
+        for row in table_rows:
+            widths[column] = max(widths[column], display_width(row[column]))
+
+    def border(char="-"):
+        return "+" + "+".join(char * (widths[column] + 2) for column in columns) + "+"
+
+    header = (
+        "| "
+        + " | ".join(pad_display(headers.get(column, column), widths[column]) for column in columns)
+        + " |"
+    )
+    lines = [border("-"), header, border("=")]
+    for source, row in zip(rows, table_rows):
+        cells = []
+        for column in columns:
+            align = "right" if column in right_align or is_number(source.get(column)) else "left"
+            cells.append(pad_display(row[column], widths[column], align))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append(border("-"))
+    return "\n".join(lines)
+
+
+def fmt_float(value):
+    return f"{value:.6f}"
+
+
+def mib(value):
+    return value / (1024 * 1024)
+
+
+def fmt_us(value):
+    return round(value, 6)
+
+
+def pipeline_time(loads, computes, *, compute_ready_us=0.0):
+    if len(loads) != len(computes):
+        raise ValueError("loads and computes must have the same length")
+    load_done = 0.0
+    compute_done = compute_ready_us
+    for load_us, compute_us in zip(loads, computes):
+        load_done += load_us
+        compute_done = max(compute_done, load_done) + compute_us
+    return compute_done
+
+
+def tile_compute_efficiency(tile_m, tile_k, *, bank_efficiency, attention=False):
+    if attention:
+        m_ref = 128
+        k_ref = 512
+        floor = 0.68
+    else:
+        m_ref = 128
+        k_ref = 256
+        floor = 0.65
+    m_factor = 0.85 + 0.15 * min(1.0, tile_m / m_ref)
+    k_factor = 0.85 + 0.15 * min(1.0, tile_k / k_ref)
+    return max(floor, bank_efficiency * m_factor * k_factor)
+
+
+def split_evenly(total, tile):
+    values = []
+    remaining = total
+    while remaining > 0:
+        current = min(tile, remaining)
+        values.append(current)
+        remaining -= current
+    return values
+
+
+def gemm_tile_sram(tile_m, tile_k, out_cols, *, projections=1, keep_full_weight=False, output_stage=True):
+    input_buffer = tile_m * tile_k * ELEM_BYTES
+    weight_buffer = projections * tile_k * out_cols * ELEM_BYTES
+    weight_part = weight_buffer if keep_full_weight else 2 * weight_buffer
+    accumulator = projections * tile_m * out_cols * ACC_BYTES
+    output = projections * tile_m * out_cols * ELEM_BYTES if output_stage else 0
+    return 2 * input_buffer + weight_part + accumulator + output
+
+
+def attention_tile_sram(query_tile, kv_tile, head_dim):
+    q = query_tile * head_dim * ELEM_BYTES
+    kv_double_buffer = 2 * (2 * kv_tile * head_dim * ELEM_BYTES)
+    scores = query_tile * kv_tile * ACC_BYTES
+    probs = query_tile * kv_tile * ELEM_BYTES
+    output = query_tile * head_dim * ACC_BYTES
+    return q + kv_double_buffer + scores + probs + output
+
+
+def choose_gemm_tile(
+    stage,
+    total_m,
+    total_k,
+    out_cols,
+    streamed_bytes,
+    compute_us,
+    load_us,
+    limit_bytes,
+    note,
+    *,
+    tile_overhead_us=0.0,
+    bank_efficiency=1.0,
+    projections=1,
+    keep_full_weight=False,
+    output_stage=True,
+):
+    m_candidates = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512]
+    k_candidates = [32, 64, 96, 128, 192, 224, 256, 320, 384, 512, 768, 1024, 1536, 2048]
+    valid = []
+    for tile_m in m_candidates:
+        if tile_m > total_m:
+            continue
+        for tile_k in k_candidates:
+            if tile_k > total_k:
+                continue
+            sram = gemm_tile_sram(
+                tile_m,
+                tile_k,
+                out_cols,
+                projections=projections,
+                keep_full_weight=keep_full_weight,
+                output_stage=output_stage,
+            )
+            if sram > limit_bytes:
+                continue
+            loads = []
+            computes = []
+            efficiency = tile_compute_efficiency(
+                tile_m,
+                tile_k,
+                bank_efficiency=bank_efficiency,
+            )
+            for current_m in split_evenly(total_m, tile_m):
+                for current_k in split_evenly(total_k, tile_k):
+                    fraction = (current_m * current_k) / (total_m * total_k)
+                    loads.append(load_us * fraction)
+                    computes.append(compute_us * fraction / efficiency + tile_overhead_us)
+            valid.append(
+                TileChoice(
+                    stage=stage,
+                    tile_m=tile_m,
+                    tile_k=tile_k,
+                    tiles=ceil_div(total_m, tile_m) * ceil_div(total_k, tile_k),
+                    sram_bytes=sram,
+                    streamed_bytes=streamed_bytes,
+                    compute_us=fmt_us(compute_us),
+                    dram_load_us=fmt_us(load_us),
+                    pipelined_us=fmt_us(pipeline_time(loads, computes)),
+                    note=note,
+                )
+            )
+    if not valid:
+        raise ValueError(f"No SRAM-feasible tile found for {stage}")
+    return min(valid, key=lambda item: (item.pipelined_us, item.tiles, -item.tile_m, -item.tile_k))
+
+
+def choose_attention_tile(
+    total_q,
+    total_kv,
+    head_dim,
+    compute_us,
+    load_us,
+    limit_bytes,
+    *,
+    tile_overhead_us=0.0,
+    bank_efficiency=1.0,
+):
+    valid = []
+    for query_tile in [16, 32, 48, 64, 96, 128, 192, 256]:
+        if query_tile > total_q:
+            continue
+        for kv_tile in [64, 128, 256, 384, 512, 768, 1024, 1536, 2048]:
+            if kv_tile > total_kv:
+                continue
+            sram = attention_tile_sram(query_tile, kv_tile, head_dim)
+            if sram > limit_bytes:
+                continue
+            q_tiles = ceil_div(total_q, query_tile)
+            kv_tiles = ceil_div(total_kv, kv_tile)
+            efficiency = tile_compute_efficiency(
+                query_tile,
+                kv_tile,
+                bank_efficiency=bank_efficiency,
+                attention=True,
+            )
+            loads = []
+            computes = []
+            for _ in split_evenly(total_q, query_tile):
+                for _ in split_evenly(total_kv, kv_tile):
+                    loads.append(load_us / (q_tiles * kv_tiles))
+                    computes.append(compute_us / (q_tiles * kv_tiles) / efficiency + tile_overhead_us)
+            valid.append(
+                TileChoice(
+                    stage="MHA causal attention",
+                    tile_m=query_tile,
+                    tile_k=kv_tile,
+                    tiles=q_tiles * kv_tiles,
+                    sram_bytes=sram,
+                    streamed_bytes=total_kv * 2 * head_dim * ELEM_BYTES,
+                    compute_us=fmt_us(compute_us),
+                    dram_load_us=fmt_us(load_us),
+                    pipelined_us=fmt_us(pipeline_time(loads, computes)),
+                    note="query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM",
+                )
+            )
+    if not valid:
+        raise ValueError("No SRAM-feasible tile found for MHA causal attention")
+    return min(valid, key=lambda item: (item.pipelined_us, item.tiles, -item.tile_m, -item.tile_k))
+
+
+def find_stage(table, name):
+    for row in table:
+        if row["stage"] == name:
+            return row
+    raise KeyError(name)
+
+
+def validate_args(args):
+    if min(
+        args.batch,
+        args.seq_len,
+        args.tp,
+        args.ep,
+        args.hidden_size,
+        args.num_attention_heads,
+        args.num_kv_heads,
+        args.head_dim,
+        args.num_experts,
+        args.num_experts_per_tok,
+        args.moe_intermediate_size,
+        args.macs_per_pe,
+        args.compute_frequency_ghz,
+        args.compute_utilization,
+        args.noc_frequency_ghz,
+        args.flit_width_bits,
+        args.vc_buffer_size,
+        args.dram_tck_ns,
+        args.dram_burst_bytes,
+    ) <= 0:
+        raise ValueError("All dimensions and hardware parameters must be positive")
+    if args.sram_mib is not None and args.sram_mib <= 0:
+        raise ValueError("--sram must be positive when provided")
+    if not 0 < args.sram_usable_ratio <= 1:
+        raise ValueError("--sram-usable-ratio must be in (0, 1]")
+    if args.sram_reserve_kib < 0:
+        raise ValueError("--sram-reserve-kib must be non-negative")
+    if args.tile_control_overhead_us < 0:
+        raise ValueError("--tile-control-overhead-us must be non-negative")
+    if not 0 < args.sram_bank_efficiency <= 1:
+        raise ValueError("--sram-bank-efficiency must be in (0, 1]")
+    if args.batch != args.ep:
+        raise ValueError("Step 7 mapping requires global batch == EP so each EP rank owns one batch")
+    if args.num_kv_heads != args.tp:
+        raise ValueError("Step 7 mapping requires num_key_value_heads == TP")
+    if args.num_attention_heads % args.tp:
+        raise ValueError("num_attention_heads must divide evenly across TP")
+    if args.num_experts % args.ep:
+        raise ValueError("num_experts must divide evenly across EP")
+    if args.moe_intermediate_size % args.tp:
+        raise ValueError("moe_intermediate_size must divide evenly across TP")
+    if args.hidden_size % 4:
+        raise ValueError("hidden_size must divide evenly across the 4 PE rows")
+    q_out_tp = args.num_attention_heads * args.head_dim // args.tp
+    kv_out_tp = args.num_kv_heads * args.head_dim // args.tp
+    qkv_out_tp = q_out_tp + 2 * kv_out_tp
+    if qkv_out_tp % 4:
+        raise ValueError("TP-local QKV output width must divide evenly across 4 PE columns")
+    if q_out_tp % 4:
+        raise ValueError("TP-local attention output width must divide evenly across 4 PE columns")
+    local_moe_intermediate = args.moe_intermediate_size // args.tp
+    if local_moe_intermediate % 4:
+        raise ValueError("TP-local MoE intermediate must divide evenly across 4 PE rows")
+    ep_local_experts = args.num_experts // args.ep
+    routed_assignments = args.seq_len * args.num_experts_per_tok // args.ep
+    if args.seq_len * args.num_experts_per_tok % args.ep:
+        raise ValueError("Routed token-expert assignments must divide evenly across EP")
+    if routed_assignments % ep_local_experts:
+        raise ValueError("EP-local routed assignments must divide evenly across local experts")
+    if not args.ramulator.exists() or not args.booksim.exists():
+        raise FileNotFoundError("Build Ramulator2 and BookSim2 before running the simulator")
+
+
+def apply_qwen3_config(args):
+    config = load_model_config(args.model_config)
+    args.hidden_size = args.hidden_size or int(config["hidden_size"])
+    args.num_attention_heads = args.num_attention_heads or int(config["num_attention_heads"])
+    args.num_kv_heads = args.num_kv_heads or int(config["num_key_value_heads"])
+    args.head_dim = args.head_dim or int(config.get("head_dim", args.hidden_size // args.num_attention_heads))
+    args.num_experts = args.num_experts or int(config["num_experts"])
+    args.num_experts_per_tok = args.num_experts_per_tok or int(config["num_experts_per_tok"])
+    args.moe_intermediate_size = args.moe_intermediate_size or int(config["moe_intermediate_size"])
+    args.model_name = config.get("_name_or_path", "Qwen/Qwen3-235B-A22B")
+    args.model_type = config.get("model_type", args.model_config.stem)
+
+
+def run_moe_serial(dims, args):
+    waves = dims["ep_local_experts"]
+    label = "qwen3_moe_serial"
+    tokens = dims["tokens_per_expert"]
+    hidden_chunk = dims["hidden_chunk"]
+    expert_intermediate_chunk = dims["expert_intermediate_chunk"]
+
+    gate_up_weight_bytes = 2 * hidden_chunk * expert_intermediate_chunk * ELEM_BYTES
+    down_weight_bytes = expert_intermediate_chunk * hidden_chunk * ELEM_BYTES
+    intermediate_chunk_bytes = tokens * expert_intermediate_chunk * ELEM_BYTES
+    hidden_chunk_bytes = tokens * hidden_chunk * ELEM_BYTES
+
+    dram_results = [
+        run_dram(f"{label}_gate_up_weight", "load", gate_up_weight_bytes, args, args.work_dir),
+        run_dram(f"{label}_down_weight", "load", down_weight_bytes, args, args.work_dir),
+        run_dram(f"{label}_down_output", "store", hidden_chunk_bytes, args, args.work_dir),
+    ]
+    dram = {(item.label, item.operation): item for item in dram_results}
+    gate_up_to_down = measure_moe_gate_up_to_down(label, intermediate_chunk_bytes, args, args.work_dir)
+    down_reduce = measure_column_reduce(f"{label}_down_output_reduce", hidden_chunk_bytes, args, args.work_dir)
+
+    compute_capacity = args.macs_per_pe * args.compute_frequency_ghz * 1e9 * args.compute_utilization
+    to_us = lambda ops: ops / compute_capacity * 1e6
+    gate_up_compute_us = to_us(2 * tokens * hidden_chunk * expert_intermediate_chunk)
+    swiglu_compute_us = to_us(tokens * expert_intermediate_chunk * args.swiglu_ops_per_element)
+    down_compute_us = to_us(tokens * expert_intermediate_chunk * hidden_chunk)
+    gate_up_load_us = format_us(dram[(f"{label}_gate_up_weight", "load")].latency_ns)
+    down_load_us = format_us(dram[(f"{label}_down_weight", "load")].latency_ns)
+    store_us = format_us(dram[(f"{label}_down_output", "store")].latency_ns)
+    gate_comm_us = format_us(sum_latency(gate_up_to_down))
+    down_comm_us = format_us(down_reduce.latency_ns)
+
+    per_expert_conservative_us = (
+        gate_up_load_us
+        + gate_up_compute_us
+        + gate_comm_us
+        + swiglu_compute_us
+        + down_load_us
+        + down_compute_us
+        + max(down_comm_us, store_us)
+    )
+    per_expert_overlap_us = (
+        max(gate_up_load_us, gate_up_compute_us)
+        + swiglu_compute_us
+        + max(gate_comm_us, down_load_us)
+        + down_compute_us
+        + max(down_comm_us, store_us)
+    )
+    return {
+        "waves": waves,
+        "tokens_per_expert": tokens,
+        "gate_up_compute_us": gate_up_compute_us,
+        "swiglu_compute_us": swiglu_compute_us,
+        "down_compute_us": down_compute_us,
+        "compute_us": gate_up_compute_us + swiglu_compute_us + down_compute_us,
+        "communication_us": gate_comm_us + down_comm_us,
+        "gate_up_to_down_comm_us": gate_comm_us,
+        "down_reduce_comm_us": down_comm_us,
+        "dram_load_us": gate_up_load_us + down_load_us,
+        "gate_up_load_us": gate_up_load_us,
+        "down_load_us": down_load_us,
+        "dram_store_us": store_us,
+        "per_expert_conservative_us": per_expert_conservative_us,
+        "per_expert_overlap_us": per_expert_overlap_us,
+        "total_conservative_us": waves * per_expert_conservative_us,
+        "total_overlap_us": waves * per_expert_overlap_us,
+        "dram": dram_results,
+        "communication": gate_up_to_down + [down_reduce],
+        "bytes": {
+            "gate_up_weight": gate_up_weight_bytes,
+            "down_weight": down_weight_bytes,
+            "intermediate_chunk": intermediate_chunk_bytes,
+            "hidden_chunk": hidden_chunk_bytes,
+        },
+    }
+
+
+def build_qwen3_prefill(args):
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+
+    s = args.seq_len
+    q_heads_tp = args.num_attention_heads // args.tp
+    kv_heads_tp = args.num_kv_heads // args.tp
+    ep_local_experts = args.num_experts // args.ep
+    routed_assignments = s * args.num_experts_per_tok // args.ep
+    tokens_per_expert = routed_assignments // ep_local_experts
+    hidden_chunk = args.hidden_size // 4
+    q_out_tp = args.num_attention_heads * args.head_dim // args.tp
+    kv_out_tp = args.num_kv_heads * args.head_dim // args.tp
+    qkv_out_tp = q_out_tp + 2 * kv_out_tp
+    qkv_chunk = qkv_out_tp // 4
+    local_attn_dim = q_out_tp
+    attn_chunk = local_attn_dim // 4
+    local_moe_intermediate = args.moe_intermediate_size // args.tp
+    expert_intermediate_chunk = local_moe_intermediate // 4
+
+    dims = {
+        "global_batch": args.batch,
+        "ep_local_batch": 1,
+        "seq_len": s,
+        "tp": args.tp,
+        "ep": args.ep,
+        "hidden_size": args.hidden_size,
+        "q_heads": args.num_attention_heads,
+        "kv_heads": args.num_kv_heads,
+        "q_heads_tp": q_heads_tp,
+        "kv_heads_tp": kv_heads_tp,
+        "head_dim": args.head_dim,
+        "qkv_tp_out": qkv_out_tp,
+        "local_attention_dim": local_attn_dim,
+        "num_experts": args.num_experts,
+        "ep_local_experts": ep_local_experts,
+        "num_experts_per_tok": args.num_experts_per_tok,
+        "routed_assignments_per_ep": routed_assignments,
+        "tokens_per_expert": tokens_per_expert,
+        "moe_intermediate_size": args.moe_intermediate_size,
+        "local_moe_intermediate": local_moe_intermediate,
+        "hidden_chunk": hidden_chunk,
+        "qkv_chunk": qkv_chunk,
+        "attn_chunk": attn_chunk,
+        "expert_intermediate_chunk": expert_intermediate_chunk,
+    }
+
+    qkv_input_bytes = s * hidden_chunk * ELEM_BYTES
+    qkv_weight_bytes = hidden_chunk * qkv_chunk * ELEM_BYTES
+    qkv_left_load_bytes = qkv_input_bytes + qkv_weight_bytes
+    qkv_kv_store_bytes = s * 2 * (kv_out_tp // 4) * ELEM_BYTES
+    mha_q_bytes_per_pe = s * args.head_dim * ELEM_BYTES
+    mha_kv_bytes_tp = s * 2 * kv_heads_tp * args.head_dim * ELEM_BYTES
+    mha_kv_slice_bytes = mha_kv_bytes_tp // 4
+    oproj_weight_bytes = attn_chunk * hidden_chunk * ELEM_BYTES
+    oproj_ln_param_bytes = 2 * hidden_chunk * ELEM_BYTES
+    hidden_chunk_bytes = s * hidden_chunk * ELEM_BYTES
+
+    dram_results = [
+        run_dram("qwen3_qkv_input_and_weight", "load", qkv_left_load_bytes, args, args.work_dir),
+        run_dram("qwen3_qkv_kv_cache", "store", qkv_kv_store_bytes, args, args.work_dir),
+        run_dram("qwen3_mha_kv_slice", "load", mha_kv_slice_bytes, args, args.work_dir),
+        run_dram("qwen3_oproj_weight", "load", oproj_weight_bytes, args, args.work_dir),
+        run_dram("qwen3_oproj_ln_param", "load", oproj_ln_param_bytes, args, args.work_dir),
+    ]
+    dram = {(item.label, item.operation): item for item in dram_results}
+
+    qkv_input_bcast = measure_row_broadcast("qwen3_qkv_input_row_broadcast", qkv_input_bytes, args, args.work_dir)
+    qkv_col_reduce = measure_column_reduce("qwen3_qkv_column_reduce", s * qkv_chunk * ELEM_BYTES, args, args.work_dir)
+    mha_q_scatter = measure_q_scatter("qwen3_mha_q_scatter", mha_q_bytes_per_pe, args, args.work_dir)
+    mha_kv_broadcast = measure_kv_allgather_broadcast(
+        "qwen3_mha_kv_distribution",
+        mha_kv_slice_bytes,
+        mha_kv_bytes_tp,
+        args,
+        args.work_dir,
+    )
+    mha_output_gather = measure_all_to_left_edge("qwen3_mha_output_to_oproj", mha_q_bytes_per_pe, args, args.work_dir)
+    mha_output_bcast = measure_row_broadcast("qwen3_oproj_input_row_broadcast", s * attn_chunk * ELEM_BYTES, args, args.work_dir)
+    oproj_reduce = measure_column_reduce("qwen3_oproj_output_reduce", hidden_chunk_bytes, args, args.work_dir)
+    ln_stats = run_booksim_stage(
+        "qwen3_layernorm_stats",
+        [1, 2, 3],
+        [0, 0, 0, 0] + list(range(4, 16)),
+        s * 2 * 4,
+        args,
+        args.work_dir,
+    )
+    ln_bcast = run_booksim_stage(
+        "qwen3_layernorm_broadcast",
+        [0],
+        "row_bcast(4)",
+        s * 2 * 4,
+        args,
+        args.work_dir,
+        batch_size=3,
+    )
+    ln_col_bcast = measure_column_broadcast("qwen3_layernorm_output_col_broadcast", hidden_chunk_bytes, args, args.work_dir)
+
+    comm = {
+        "qkv": [qkv_input_bcast, qkv_col_reduce],
+        "mha": mha_q_scatter + mha_kv_broadcast + [mha_output_gather],
+        "oproj_ln": [mha_output_bcast, oproj_reduce, ln_stats, ln_bcast, ln_col_bcast],
+    }
+
+    compute_capacity = args.macs_per_pe * args.compute_frequency_ghz * 1e9 * args.compute_utilization
+    to_us = lambda ops: ops / compute_capacity * 1e6
+
+    qkv_compute_us = to_us(s * hidden_chunk * qkv_chunk)
+    qkv_comm_us = format_us(sum_latency(comm["qkv"]))
+    qkv_load_us = format_us(dram[("qwen3_qkv_input_and_weight", "load")].latency_ns)
+    qkv_store_us = format_us(dram[("qwen3_qkv_kv_cache", "store")].latency_ns)
+    qkv_conservative_us = qkv_load_us + qkv_comm_us + qkv_compute_us + qkv_store_us
+    qkv_overlap_us = max(qkv_load_us, qkv_comm_us, qkv_compute_us) + qkv_store_us
+
+    causal_scores = s * (s + 1) // 2
+    qk_macs = causal_scores * args.head_dim
+    av_macs = qk_macs
+    softmax_ops = causal_scores * args.softmax_ops_per_score
+    mha_compute_us = to_us(qk_macs + av_macs + softmax_ops)
+    mha_comm_us = format_us(sum_latency(comm["mha"]))
+    mha_load_us = format_us(dram[("qwen3_mha_kv_slice", "load")].latency_ns)
+    mha_conservative_us = mha_load_us + mha_comm_us + mha_compute_us
+    mha_overlap_us = max(mha_load_us, mha_comm_us, mha_compute_us)
+
+    oproj_compute_us = to_us(s * attn_chunk * hidden_chunk)
+    ln_compute_us = to_us(s * hidden_chunk * args.layernorm_ops_per_element)
+    oproj_ln_comm_us = format_us(sum_latency(comm["oproj_ln"]))
+    oproj_load_us = format_us(
+        dram[("qwen3_oproj_weight", "load")].latency_ns
+        + dram[("qwen3_oproj_ln_param", "load")].latency_ns
+    )
+    oproj_ln_conservative_us = oproj_load_us + oproj_ln_comm_us + oproj_compute_us + ln_compute_us
+    oproj_ln_overlap_us = max(oproj_load_us, oproj_ln_comm_us, oproj_compute_us) + ln_compute_us
+
+    serial_moe = run_moe_serial(dims, args)
+
+    rows = [
+        {
+            "stage": "QKV generation",
+            "matrix": f"[{s},{args.hidden_size}]x[{args.hidden_size},{qkv_out_tp}]",
+            "per_pe": f"[{s},{hidden_chunk}]x[{hidden_chunk},{qkv_chunk}]",
+            "compute_us": qkv_compute_us,
+            "communication_us": qkv_comm_us,
+            "dram_load_us": qkv_load_us,
+            "dram_store_us": qkv_store_us,
+            "e2e_conservative_us": qkv_conservative_us,
+            "e2e_overlap_us": qkv_overlap_us,
+        },
+        {
+            "stage": "MHA causal attention",
+            "matrix": f"TP-local {q_heads_tp} Q heads, {kv_heads_tp} KV head, causal S={s}",
+            "per_pe": "1 Q head x full sequence tokens",
+            "compute_us": mha_compute_us,
+            "communication_us": mha_comm_us,
+            "dram_load_us": mha_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": mha_conservative_us,
+            "e2e_overlap_us": mha_overlap_us,
+        },
+        {
+            "stage": "Output projection + LN",
+            "matrix": f"[{s},{local_attn_dim}]x[{local_attn_dim},{args.hidden_size}]",
+            "per_pe": f"[{s},{attn_chunk}]x[{attn_chunk},{hidden_chunk}]",
+            "compute_us": oproj_compute_us + ln_compute_us,
+            "communication_us": oproj_ln_comm_us,
+            "dram_load_us": oproj_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": oproj_ln_conservative_us,
+            "e2e_overlap_us": oproj_ln_overlap_us,
+        },
+        {
+            "stage": "MoE gate/up/down serial",
+            "matrix": (
+                f"{ep_local_experts} experts x "
+                f"(2x[{tokens_per_expert},{args.hidden_size}]x[{args.hidden_size},{local_moe_intermediate}] + "
+                f"[{tokens_per_expert},{local_moe_intermediate}]x[{local_moe_intermediate},{args.hidden_size}])"
+            ),
+            "per_pe": (
+                f"gate/up 2x[{tokens_per_expert},{hidden_chunk}]x[{hidden_chunk},{expert_intermediate_chunk}], "
+                f"down [{tokens_per_expert},{expert_intermediate_chunk}]x[{expert_intermediate_chunk},{hidden_chunk}]"
+            ),
+            "compute_us": serial_moe["compute_us"] * serial_moe["waves"],
+            "communication_us": serial_moe["communication_us"] * serial_moe["waves"],
+            "dram_load_us": serial_moe["dram_load_us"] * serial_moe["waves"],
+            "dram_store_us": serial_moe["dram_store_us"] * serial_moe["waves"],
+            "e2e_conservative_us": serial_moe["total_conservative_us"],
+            "e2e_overlap_us": serial_moe["total_overlap_us"],
+        },
+    ]
+
+    summary = {
+        "qkv_conservative_us": qkv_conservative_us,
+        "qkv_overlap_us": qkv_overlap_us,
+        "mha_conservative_us": mha_conservative_us,
+        "mha_overlap_us": mha_overlap_us,
+        "oproj_ln_conservative_us": oproj_ln_conservative_us,
+        "oproj_ln_overlap_us": oproj_ln_overlap_us,
+        "mha_oproj_ln_conservative_us": mha_conservative_us + oproj_ln_conservative_us,
+        "mha_oproj_ln_overlap_us": mha_overlap_us + oproj_ln_overlap_us,
+        "moe_serial_conservative_us": serial_moe["total_conservative_us"],
+        "moe_serial_overlap_us": serial_moe["total_overlap_us"],
+        "e2e_serial_conservative_us": (
+            qkv_conservative_us
+            + mha_conservative_us
+            + oproj_ln_conservative_us
+            + serial_moe["total_conservative_us"]
+        ),
+        "e2e_serial_overlap_us": (
+            qkv_overlap_us
+            + mha_overlap_us
+            + oproj_ln_overlap_us
+            + serial_moe["total_overlap_us"]
+        ),
+        "qkv_compute_us": qkv_compute_us,
+        "mha_compute_us": mha_compute_us,
+        "oproj_compute_us": oproj_compute_us,
+        "layernorm_compute_us": ln_compute_us,
+        "mha_causal_scores_per_head": causal_scores,
+        "mha_q_scatter_us": format_us(sum_latency(mha_q_scatter)),
+        "mha_kv_row_allgather_us": format_us(mha_kv_broadcast[0].latency_ns),
+        "mha_kv_column_broadcast_us": format_us(mha_kv_broadcast[1].latency_ns),
+        "mha_output_gather_us": format_us(mha_output_gather.latency_ns),
+    }
+    return {
+        "dimensions": dims,
+        "table": rows,
+        "dram": dram_results,
+        "communication": comm,
+        "moe_serial": serial_moe,
+        "summary": summary,
+        "model_name": args.model_name,
+        "model_type": args.model_type,
+    }
+
+
+def evaluate_sram(prefill, args):
+    sram_mib = args.sram_mib
+    physical_limit_bytes = int(sram_mib * 1024 * 1024)
+    reserve_bytes = int(args.sram_reserve_kib * 1024)
+    limit_bytes = int(physical_limit_bytes * args.sram_usable_ratio) - reserve_bytes
+    if limit_bytes <= 0:
+        raise ValueError("Effective usable SRAM is not positive; lower reserve or increase --sram")
+
+    dim = prefill["dimensions"]
+    summary = prefill["summary"]
+    table = prefill["table"]
+    dram = {(item.label, item.operation): item for item in prefill["dram"]}
+    serial_moe = prefill["moe_serial"]
+    moe_dram = {(item.label, item.operation): item for item in serial_moe["dram"]}
+
+    qkv_choice = choose_gemm_tile(
+        "QKV fused projection",
+        dim["seq_len"],
+        dim["hidden_chunk"],
+        dim["qkv_chunk"],
+        dram[("qwen3_qkv_input_and_weight", "load")].bytes,
+        summary["qkv_compute_us"],
+        find_stage(table, "QKV generation")["dram_load_us"],
+        limit_bytes,
+        "weight tile resident，token input 双缓冲，Q/K/V output staging",
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+        keep_full_weight=True,
+    )
+
+    attention_choice = choose_attention_tile(
+        dim["seq_len"],
+        dim["seq_len"],
+        dim["head_dim"],
+        summary["mha_compute_us"],
+        find_stage(table, "MHA causal attention")["dram_load_us"],
+        limit_bytes,
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+    )
+
+    oproj_choice = choose_gemm_tile(
+        "Output projection",
+        dim["seq_len"],
+        dim["attn_chunk"],
+        dim["hidden_chunk"],
+        dram[("qwen3_oproj_weight", "load")].bytes,
+        summary["oproj_compute_us"],
+        find_stage(table, "Output projection + LN")["dram_load_us"],
+        limit_bytes,
+        "output projection weight resident，attention output 按 token tile 流入",
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+        keep_full_weight=True,
+    )
+
+    gate_choice = choose_gemm_tile(
+        "MoE gate/up projection",
+        dim["tokens_per_expert"],
+        dim["hidden_chunk"],
+        dim["expert_intermediate_chunk"],
+        moe_dram[("qwen3_moe_serial_gate_up_weight", "load")].bytes,
+        serial_moe["gate_up_compute_us"],
+        serial_moe["gate_up_load_us"],
+        limit_bytes,
+        "gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged",
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+        projections=2,
+    )
+
+    down_choice = choose_gemm_tile(
+        "MoE down projection",
+        dim["tokens_per_expert"],
+        dim["expert_intermediate_chunk"],
+        dim["hidden_chunk"],
+        moe_dram[("qwen3_moe_serial_down_weight", "load")].bytes,
+        serial_moe["down_compute_us"],
+        serial_moe["down_load_us"],
+        limit_bytes,
+        "down expert weight 按 K tile 双缓冲，输出 tile staged",
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+    )
+
+    qkv_row = find_stage(table, "QKV generation")
+    mha_row = find_stage(table, "MHA causal attention")
+    oproj_row = find_stage(table, "Output projection + LN")
+    qkv_sram_us = max(qkv_row["communication_us"], qkv_choice.pipelined_us) + qkv_row["dram_store_us"]
+    mha_sram_us = max(mha_row["communication_us"], attention_choice.pipelined_us)
+    oproj_ln_sram_us = max(oproj_row["communication_us"], oproj_choice.pipelined_us) + summary["layernorm_compute_us"]
+
+    down_compute_tail_us = max(0.0, down_choice.pipelined_us - down_choice.dram_load_us)
+    moe_per_expert_sram_us = (
+        gate_choice.pipelined_us
+        + serial_moe["swiglu_compute_us"]
+        + max(serial_moe["gate_up_to_down_comm_us"], down_choice.dram_load_us)
+        + down_compute_tail_us
+        + max(serial_moe["down_reduce_comm_us"], serial_moe["dram_store_us"])
+    )
+    moe_sram_us = serial_moe["waves"] * moe_per_expert_sram_us
+
+    timing = {
+        "qkv_conservative_us": summary["qkv_conservative_us"],
+        "mha_oproj_ln_conservative_us": summary["mha_oproj_ln_conservative_us"],
+        "moe_conservative_us": summary["moe_serial_conservative_us"],
+        "baseline_conservative_us": summary["e2e_serial_conservative_us"],
+        "qkv_step7_overlap_us": summary["qkv_overlap_us"],
+        "mha_oproj_ln_step7_overlap_us": summary["mha_oproj_ln_overlap_us"],
+        "moe_step7_overlap_us": summary["moe_serial_overlap_us"],
+        "step7_overlap_e2e_us": summary["e2e_serial_overlap_us"],
+        "qkv_sram_us": fmt_us(qkv_sram_us),
+        "mha_oproj_ln_sram_us": fmt_us(mha_sram_us + oproj_ln_sram_us),
+        "moe_sram_us": fmt_us(moe_sram_us),
+        "moe_per_expert_sram_us": fmt_us(moe_per_expert_sram_us),
+        "moe_down_compute_tail_us": fmt_us(down_compute_tail_us),
+    }
+    timing["sram_overlap_e2e_us"] = fmt_us(
+        timing["qkv_sram_us"] + timing["mha_oproj_ln_sram_us"] + timing["moe_sram_us"]
+    )
+
+    rows = [
+        {
+            "stage": "QKV",
+            "overlap": "input token tile load、QKV weight resident/stream、GEMM compute 与 row-broadcast/reduce 尽量流水",
+            "sram": f"峰值 {mib(qkv_choice.sram_bytes):.3f} MiB/PE，低于有效 {mib(limit_bytes):.3f} MiB",
+            "latency_us": timing["qkv_sram_us"],
+        },
+        {
+            "stage": "MHA causal attention",
+            "overlap": "K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM",
+            "sram": f"峰值 {mib(attention_choice.sram_bytes):.3f} MiB/PE，KV cache 不常驻",
+            "latency_us": mha_sram_us,
+        },
+        {
+            "stage": "Output Projection + LN",
+            "overlap": "attention output token tile、oproj weight load/resident 与 GEMM overlap；LN 参数可预取",
+            "sram": f"峰值 {mib(oproj_choice.sram_bytes):.3f} MiB/PE",
+            "latency_us": oproj_ln_sram_us,
+        },
+        {
+            "stage": "MoE Gate/Up",
+            "overlap": "gate/up expert weight K tile load 藏在 GEMM tile compute 内",
+            "sram": f"峰值 {mib(gate_choice.sram_bytes):.3f} MiB/PE",
+            "latency_us": gate_choice.pipelined_us,
+        },
+        {
+            "stage": "MoE Down",
+            "overlap": "gate-to-down communication 期间可预取 down weight；down GEMM 等 activation 到位后执行",
+            "sram": f"峰值 {mib(down_choice.sram_bytes):.3f} MiB/PE",
+            "latency_us": down_compute_tail_us,
+        },
+        {
+            "stage": "MoE per expert total",
+            "overlap": "gate/up tile pipeline、SwiGLU、gate-to-down communication、down tile pipeline、output reduce/store",
+            "sram": "输出 staging 已计入 down tile；不需要整段 expert activation 常驻",
+            "latency_us": timing["moe_per_expert_sram_us"],
+        },
+    ]
+    choices = [qkv_choice, attention_choice, oproj_choice, gate_choice, down_choice]
+    return {
+        "sram_limit_bytes_per_pe": physical_limit_bytes,
+        "sram_effective_bytes_per_pe": limit_bytes,
+        "sram_limit_mib_per_pe": sram_mib,
+        "sram_effective_mib_per_pe": mib(limit_bytes),
+        "sram_usable_ratio": args.sram_usable_ratio,
+        "sram_reserve_kib": args.sram_reserve_kib,
+        "tile_control_overhead_us": args.tile_control_overhead_us,
+        "sram_bank_efficiency": args.sram_bank_efficiency,
+        "tile_choices": choices,
+        "overlap_rows": rows,
+        "timing": timing,
+    }
+
+
+def render_prefill_txt(args, result):
+    dim = result["dimensions"]
+    summary = result["summary"]
+    serial_moe = result["moe_serial"]
+    moe_rows = [
+        {
+            "scope": "single expert",
+            "experts": 1,
+            "tokens": serial_moe["tokens_per_expert"],
+            "compute_us": serial_moe["compute_us"],
+            "communication_us": serial_moe["communication_us"],
+            "dram_load_us": serial_moe["dram_load_us"],
+            "dram_store_us": serial_moe["dram_store_us"],
+            "e2e_conservative_us": serial_moe["per_expert_conservative_us"],
+            "e2e_overlap_us": serial_moe["per_expert_overlap_us"],
+        },
+        {
+            "scope": "32 experts serial",
+            "experts": serial_moe["waves"],
+            "tokens": serial_moe["tokens_per_expert"] * serial_moe["waves"],
+            "compute_us": serial_moe["compute_us"] * serial_moe["waves"],
+            "communication_us": serial_moe["communication_us"] * serial_moe["waves"],
+            "dram_load_us": serial_moe["dram_load_us"] * serial_moe["waves"],
+            "dram_store_us": serial_moe["dram_store_us"] * serial_moe["waves"],
+            "e2e_conservative_us": serial_moe["total_conservative_us"],
+            "e2e_overlap_us": serial_moe["total_overlap_us"],
+        },
+    ]
+    summary_rows = [
+        {
+            "metric": "Conservative serial MoE",
+            "qkv_us": summary["qkv_conservative_us"],
+            "mha_oproj_ln_us": summary["mha_oproj_ln_conservative_us"],
+            "moe_us": summary["moe_serial_conservative_us"],
+            "e2e_us": summary["e2e_serial_conservative_us"],
+        },
+        {
+            "metric": "Serial MoE overlap lower bound",
+            "qkv_us": summary["qkv_overlap_us"],
+            "mha_oproj_ln_us": summary["mha_oproj_ln_overlap_us"],
+            "moe_us": summary["moe_serial_overlap_us"],
+            "e2e_us": summary["e2e_serial_overlap_us"],
+        },
+    ]
+    dim_rows = [
+        {"name": "model", "value": result["model_name"]},
+        {"name": "model_type", "value": result["model_type"]},
+        {"name": "global_batch", "value": dim["global_batch"]},
+        {"name": "seq_len", "value": dim["seq_len"]},
+        {"name": "tp / ep", "value": f'{dim["tp"]} / {dim["ep"]}'},
+        {"name": "hidden_size", "value": dim["hidden_size"]},
+        {"name": "q_heads / kv_heads", "value": f'{dim["q_heads"]} / {dim["kv_heads"]}'},
+        {"name": "head_dim", "value": dim["head_dim"]},
+        {"name": "ep_local_experts", "value": dim["ep_local_experts"]},
+        {"name": "tokens_per_expert", "value": dim["tokens_per_expert"]},
+        {"name": "local_moe_intermediate", "value": dim["local_moe_intermediate"]},
+    ]
+    table_columns = [
+        "stage",
+        "matrix",
+        "per_pe",
+        "compute_us",
+        "communication_us",
+        "dram_load_us",
+        "dram_store_us",
+        "e2e_conservative_us",
+        "e2e_overlap_us",
+    ]
+    return "\n".join(
+        [
+            "Qwen3 Prefill + MoE Latency",
+            "=" * 28,
+            "",
+            "Dimensions",
+            render_table(dim_rows, ["name", "value"], right_align=["value"]),
+            "",
+            "Latency Table",
+            render_table(result["table"], table_columns),
+            "",
+            "MoE Serial Experts",
+            render_table(
+                moe_rows,
+                [
+                    "scope",
+                    "experts",
+                    "tokens",
+                    "compute_us",
+                    "communication_us",
+                    "dram_load_us",
+                    "dram_store_us",
+                    "e2e_conservative_us",
+                    "e2e_overlap_us",
+                ],
+            ),
+            "",
+            "End-to-End",
+            render_table(summary_rows, ["metric", "qkv_us", "mha_oproj_ln_us", "moe_us", "e2e_us"]),
+            "",
+            "Notes",
+            "- Times are in microseconds.",
+            "- Scope is one physical device: one TP shard inside one EP rank on a 4x4 PE array.",
+            "- EP ranks process different batch items, so EP ranks are not summed into one device latency.",
+            "- MoE gate means expert gate_proj, not router logits; router softmax/topk is not modeled.",
+            "- Cross-device TP all-reduce and EP all-to-all are not modeled.",
+            "- No Markdown/CSV/JSON report is emitted by this script; this TXT contains the former CSV table content.",
+            "",
+        ]
+    )
+
+
+def render_sram_txt(prefill, sram):
+    choices = sram["tile_choices"]
+    timing = sram["timing"]
+    peak = max(choices, key=lambda choice: choice.sram_bytes)
+    tile_rows = [
+        {
+            "stage": choice.stage,
+            "tile": f"M={choice.tile_m}, K={choice.tile_k}",
+            "tiles": choice.tiles,
+            "sram_mib": mib(choice.sram_bytes),
+            "streamed_mib": mib(choice.streamed_bytes),
+            "compute_us": choice.compute_us,
+            "dram_load_us": choice.dram_load_us,
+            "pipelined_us": choice.pipelined_us,
+            "note": choice.note,
+        }
+        for choice in choices
+    ]
+    timing_rows = [
+        {
+            "metric": "Step7 conservative serial MoE",
+            "qkv_us": timing["qkv_conservative_us"],
+            "mha_oproj_ln_us": timing["mha_oproj_ln_conservative_us"],
+            "moe_us": timing["moe_conservative_us"],
+            "e2e_us": timing["baseline_conservative_us"],
+        },
+        {
+            "metric": "Step7 overlap lower bound",
+            "qkv_us": timing["qkv_step7_overlap_us"],
+            "mha_oproj_ln_us": timing["mha_oproj_ln_step7_overlap_us"],
+            "moe_us": timing["moe_step7_overlap_us"],
+            "e2e_us": timing["step7_overlap_e2e_us"],
+        },
+        {
+            "metric": f'{sram["sram_limit_mib_per_pe"]:g} MiB SRAM tile pipeline',
+            "qkv_us": timing["qkv_sram_us"],
+            "mha_oproj_ln_us": timing["mha_oproj_ln_sram_us"],
+            "moe_us": timing["moe_sram_us"],
+            "e2e_us": timing["sram_overlap_e2e_us"],
+        },
+    ]
+    dim = prefill["dimensions"]
+    return "\n".join(
+        [
+            "Qwen3 Prefill SRAM Overlap Search",
+            "=" * 34,
+            "",
+            f'Physical SRAM/PE  : {sram["sram_limit_mib_per_pe"]:g} MiB ({sram["sram_limit_bytes_per_pe"]} bytes)',
+            f'Usable SRAM/PE    : {sram["sram_effective_mib_per_pe"]:.3f} MiB ({sram["sram_effective_bytes_per_pe"]} bytes)',
+            f'Usable model      : {sram["sram_usable_ratio"]:.2f} ratio, {sram["sram_reserve_kib"]:.1f} KiB reserved',
+            f'Tile overhead     : {sram["tile_control_overhead_us"]:.6f} us/tile, bank efficiency {sram["sram_bank_efficiency"]:.2f}',
+            f'Peak selected SRAM: {mib(peak.sram_bytes):.3f} MiB/PE ({peak.stage})',
+            f'Seq length        : {dim["seq_len"]}',
+            f'EP-local experts  : {dim["ep_local_experts"]}',
+            f'Tokens per expert : {dim["tokens_per_expert"]}',
+            f'SRAM overlap E2E  : {timing["sram_overlap_e2e_us"]:.6f} us',
+            "",
+            "Tile Choices",
+            render_table(
+                tile_rows,
+                [
+                    "stage",
+                    "tile",
+                    "tiles",
+                    "sram_mib",
+                    "streamed_mib",
+                    "compute_us",
+                    "dram_load_us",
+                    "pipelined_us",
+                    "note",
+                ],
+                right_align=[
+                    "tiles",
+                    "sram_mib",
+                    "streamed_mib",
+                    "compute_us",
+                    "dram_load_us",
+                    "pipelined_us",
+                ],
+            ),
+            "",
+            "Overlap Stages",
+            render_table(
+                sram["overlap_rows"],
+                ["stage", "overlap", "sram", "latency_us"],
+                right_align=["latency_us"],
+            ),
+            "",
+            "End-to-End Latency",
+            render_table(
+                timing_rows,
+                ["metric", "qkv_us", "mha_oproj_ln_us", "moe_us", "e2e_us"],
+                right_align=["qkv_us", "mha_oproj_ln_us", "moe_us", "e2e_us"],
+            ),
+            "",
+            "Modeling Notes",
+            "- BF16 activation/weight and FP32 accumulator are used for SRAM estimates.",
+            "- Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.",
+            "- Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.",
+            "- GEMM stages stream token/weight tiles instead of keeping full activations in SRAM.",
+            "- MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.",
+            "- MoE SRAM latency is evaluated per expert, then multiplied by EP-local experts under the existing serial-expert assumption.",
+            "",
+        ]
+    )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-config", type=Path, default=DEFAULT_QWEN3_CONFIG)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--seq-len", type=int, default=4096)
+    parser.add_argument("--tp", type=int, default=4)
+    parser.add_argument("--ep", type=int, default=4)
+    parser.add_argument("--hidden-size", type=int, default=None)
+    parser.add_argument("--num-attention-heads", type=int, default=None)
+    parser.add_argument("--num-kv-heads", type=int, default=None)
+    parser.add_argument("--head-dim", type=int, default=None)
+    parser.add_argument("--num-experts", type=int, default=None)
+    parser.add_argument("--num-experts-per-tok", type=int, default=None)
+    parser.add_argument("--moe-intermediate-size", type=int, default=None)
+    parser.add_argument("--macs-per-pe", type=int, default=16384)
+    parser.add_argument("--compute-frequency-ghz", type=float, default=1.0)
+    parser.add_argument("--compute-utilization", type=float, default=0.8)
+    parser.add_argument("--softmax-ops-per-score", type=float, default=5.0)
+    parser.add_argument("--layernorm-ops-per-element", type=float, default=8.0)
+    parser.add_argument("--swiglu-ops-per-element", type=float, default=8.0)
+    parser.add_argument("--noc-frequency-ghz", type=float, default=1.0)
+    parser.add_argument("--flit-width-bits", type=int, default=1024)
+    parser.add_argument("--vc-buffer-size", type=int, default=128)
+    parser.add_argument("--dram-tck-ns", type=float, default=2.0)
+    parser.add_argument("--dram-burst-bytes", type=int, default=32)
+    parser.add_argument("--ramulator", type=Path, default=RAMULATOR_ROOT / "build" / "ramulator2")
+    parser.add_argument("--ramulator-config", type=Path, default=RAMULATOR_ROOT / "3ddram_ramulator2.yaml")
+    parser.add_argument("--booksim", type=Path, default=BOOKSIM_ROOT / "src" / "booksim")
+    parser.add_argument("--work-dir", type=Path, default=HERE / "generated")
+    parser.add_argument("--output-dir", type=Path, default=HERE / "results")
+    parser.add_argument(
+        "--sram",
+        "--sram-mib",
+        dest="sram_mib",
+        nargs="?",
+        const=2.5,
+        default=None,
+        type=float,
+        help="Explore SRAM overlap using this MiB/PE limit. Use --sram alone for 2.5 MiB/PE.",
+    )
+    parser.add_argument(
+        "--sram-usable-ratio",
+        type=float,
+        default=0.90,
+        help="Fraction of physical SRAM usable by tensor tiles after system reservations.",
+    )
+    parser.add_argument(
+        "--sram-reserve-kib",
+        type=float,
+        default=128.0,
+        help="Per-PE SRAM reserved for code, descriptors, FIFOs, metadata, and scratch.",
+    )
+    parser.add_argument(
+        "--tile-control-overhead-us",
+        type=float,
+        default=0.015,
+        help="Per-tile DMA/control/barrier overhead added to SRAM tile pipelines.",
+    )
+    parser.add_argument(
+        "--sram-bank-efficiency",
+        type=float,
+        default=0.97,
+        help="Extra compute efficiency factor for SRAM bank conflicts and local scheduling.",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    args.model_config = resolve_path(args.model_config)
+    args.ramulator = resolve_path(args.ramulator)
+    args.ramulator_config = resolve_path(args.ramulator_config)
+    args.booksim = resolve_path(args.booksim)
+    args.work_dir = resolve_path(args.work_dir)
+    args.output_dir = resolve_path(args.output_dir)
+    apply_qwen3_config(args)
+    validate_args(args)
+    result = build_qwen3_prefill(args)
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    prefill_txt = args.output_dir / "qwen3_prefill_latency.txt"
+    prefill_txt.write_text(render_prefill_txt(args, result), encoding="utf-8")
+
+    sram_txt = None
+    sram = None
+    if args.sram_mib is not None:
+        sram = evaluate_sram(result, args)
+        sram_txt = args.output_dir / "qwen3_prefill_sram_overlap.txt"
+        sram_txt.write_text(render_sram_txt(result, sram), encoding="utf-8")
+
+    summary = result["summary"]
+    print("Qwen3 prefill + MoE simulation complete")
+    print(f"  global batch              : {args.batch}")
+    print(f"  seq_len                   : {args.seq_len}")
+    print(f"  TP / EP                   : {args.tp} / {args.ep}")
+    print(f"  MoE serial conservative   : {summary['moe_serial_conservative_us']:.6f} us")
+    print(f"  MoE serial overlap        : {summary['moe_serial_overlap_us']:.6f} us")
+    print(f"  E2E serial conservative   : {summary['e2e_serial_conservative_us']:.6f} us")
+    print(f"  E2E serial overlap        : {summary['e2e_serial_overlap_us']:.6f} us")
+    print(f"  output                    : {prefill_txt}")
+    if sram is not None:
+        print(f"  SRAM limit per PE         : {args.sram_mib:.3f} MiB")
+        print(f"  Effective SRAM per PE     : {sram['sram_effective_mib_per_pe']:.3f} MiB")
+        print(f"  SRAM overlap E2E          : {sram['timing']['sram_overlap_e2e_us']:.6f} us")
+        print(f"  output                    : {sram_txt}")
+
+
+if __name__ == "__main__":
+    main()

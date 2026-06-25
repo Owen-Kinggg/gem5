@@ -2,6 +2,8 @@
 
 This directory models the requested Llama2-70B decode-stage workloads with
 batch 16 and TP=8 on one 4x4 HeLioS-style PE array.
+It also includes a Step 5 prefill model with batch 1 and configurable sequence
+length.
 
 ## Run
 
@@ -18,6 +20,8 @@ Then run the end-to-end models:
 python3 qkv_simulator.py
 python3 mha_simulator.py
 python3 ffn_simulator.py
+python3 prefill_simulator.py --seq-len 4096
+python3 prefill_qwen3.py --model-config config/qwen3.json --batch 4 --seq-len 4096 --tp 4 --ep 4
 ```
 
 Outputs are written to `results/`:
@@ -31,11 +35,18 @@ Outputs are written to `results/`:
 - `FFN建模结果.md`: layer norm, FFN gate/up, SwiGLU, and down projection result.
 - `ffn_latency.csv`: compact FFN table.
 - `ffn_latency.json`: detailed FFN Ramulator and BookSim stage results.
+- `Prefill建模结果.md`: batch-1 prefill QKV, GQA MHA, output projection, and FFN result.
+- `prefill_latency.csv`: compact prefill table.
+- `prefill_latency.json`: detailed prefill Ramulator and BookSim stage results.
+- `Qwen3_Prefill建模结果.md`: Qwen3 TP4+EP4 prefill and MoE single-device result.
+- `qwen3_prefill_latency.csv`: compact Qwen3 Step 7 latency table.
+- `qwen3_prefill_latency.json`: detailed Qwen3 Step 7 Ramulator, BookSim, and MoE grouping results.
 
 Generated traces and BookSim configurations are placed in `generated/`.
 The PE compute frequency, NoC frequency/width, and all model dimensions are
 command-line parameters; run `python3 qkv_simulator.py --help` or
-`python3 mha_simulator.py --help` or `python3 ffn_simulator.py --help` for details.
+`python3 mha_simulator.py --help`, `python3 ffn_simulator.py --help`, or
+`python3 prefill_simulator.py --help` for details.
 
 ## DRAM Bandwidth Utilization
 

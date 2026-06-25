@@ -1,5 +1,0 @@
-scope,tp_local_matrix,per_pe_matrix,compute_us,communication_us,dram_load_us,dram_store_us
-Gate + Up projection,"2 x [16,8192]x[8192,3584]","2 x [16,2048]x[2048,896]",4.48,2.044,5.606,0.0
-SwiGLU,"gate/up [16,3584]","chunk [16,896]",0.00875,0.0,0.0,0.0
-Down projection,"[16,3584]x[3584,8192]","[16,896]x[896,2048]",2.24,6.18,2.834,0.158
-FFN total,"hidden 8192, local intermediate 3584",fused gate/up tile + down tile,6.728750000000001,8.224,8.44,0.158
