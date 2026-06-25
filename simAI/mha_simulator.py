@@ -244,7 +244,7 @@ def parse_args():
     parser.add_argument("--compute-utilization", type=float, default=0.8)
     parser.add_argument("--noc-frequency-ghz", type=float, default=1.0)
     parser.add_argument("--flit-width-bits", type=int, default=1024)
-    parser.add_argument("--vc-buffer-size", type=int, default=128)
+    parser.add_argument("--vc-buffer-size", type=int, default=16)
     parser.add_argument("--dram-tck-ns", type=float, default=2.0)
     parser.add_argument("--dram-burst-bytes", type=int, default=32)
     parser.add_argument("--ramulator", type=Path, default=RAMULATOR_ROOT / "build" / "ramulator2")

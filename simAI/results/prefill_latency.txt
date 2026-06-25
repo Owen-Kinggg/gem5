@@ -2,25 +2,29 @@ Llama Prefill Latency
 =====================
 
 Dimensions
-+--------------------+---------------------------+
-| name               | value                     |
-+====================+===========================+
-| model              | meta-llama/Llama-2-70b-hf |
-| batch              |                         1 |
-| seq_len            |                      4096 |
-| hidden_size        |                      8192 |
-| intermediate_size  |                     28672 |
-| tp                 |                         8 |
-| q_heads / kv_heads |                    64 / 8 |
-| head_dim           |                       128 |
-+--------------------+---------------------------+
++--------------------------+---------------------------+
+| name                     | value                     |
++==========================+===========================+
+| model                    | meta-llama/Llama-2-70b-hf |
+| batch                    |                         1 |
+| seq_len                  |                      4096 |
+| hidden_size              |                      8192 |
+| intermediate_size        |                     28672 |
+| tp                       |                         8 |
+| q_heads / kv_heads       |                    64 / 8 |
+| head_dim                 |                       128 |
+| noc_frequency_ghz        |                  1.000000 |
+| noc_flit_width_bits      |                      1024 |
+| noc_vc_buffer_flits      |                        16 |
+| noc_vc_buffer_kib_per_vc |                     2.000 |
++--------------------------+---------------------------+
 
 Latency Table
 +------------------------+----------------------------------------------+------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
 | stage                  | matrix                                       | per_pe                                                     | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
 +========================+==============================================+============================================================+=============+==================+==============+===============+=====================+================+
 | QKV generation         | [4096,8192]x[8192,1280]                      | [4096,2048]x[2048,320]                                     |  204.800000 |       454.684000 |    14.204000 |      0.470000 |          674.158000 |     454.684000 |
-| MHA causal attention   | TP-local 8 Q heads, 1 KV head, causal S=4096 | 1 Q head x interleaved query shard <= 2048 tokens          |   83.560781 |       112.744000 |     0.458000 |      0.000000 |          196.762781 |     112.744000 |
+| MHA causal attention   | TP-local 8 Q heads, 1 KV head, causal S=4096 | 1 Q head x interleaved query shard <= 2048 tokens          |   83.560781 |       110.779000 |     0.458000 |      0.000000 |          194.797781 |     110.779000 |
 | Output projection + LN | [4096,1024]x[1024,8192]                      | [4096,256]x[256,2048]                                      |  168.960000 |       837.194000 |     0.990000 |      0.000000 |         1007.144000 |     842.314000 |
 | FFN gate/up/down       | [4096,8192] -> [4096,3584] -> [4096,8192]    | gate/up [4096,2048]x[2048,896], down [4096,896]x[896,2048] | 1722.560000 |       909.350000 |     8.440000 |     14.342000 |         2654.692000 |    1722.560000 |
 +------------------------+----------------------------------------------+------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
@@ -30,13 +34,14 @@ Summary
 | item                          | latency_us  |
 +===============================+=============+
 | QKV conservative              |  674.158000 |
-| MHA + OProj + LN conservative | 1203.906781 |
+| MHA + OProj + LN conservative | 1201.941781 |
 | FFN conservative              | 2654.692000 |
-| E2E conservative              | 4532.756781 |
-| E2E overlap lower bound       | 3132.302000 |
+| E2E conservative              | 4530.791781 |
+| E2E overlap lower bound       | 3130.337000 |
 +-------------------------------+-------------+
 
 Notes
 - Times are in microseconds.
+- BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.
 - Conservative E2E serializes DRAM, NoC, compute, and store within each stage.
 - Overlap lower bound uses max(load, communication, compute, store) per stage; dependent LN compute remains after output projection.

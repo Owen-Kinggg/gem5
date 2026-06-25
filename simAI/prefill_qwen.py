@@ -984,6 +984,7 @@ def evaluate_sram(prefill, args):
 def render_prefill_txt(args, result):
     dim = result["dimensions"]
     summary = result["summary"]
+    vc_buffer_kib = args.vc_buffer_size * args.flit_width_bits / 8 / 1024
     serial_moe = result["moe_serial"]
     moe_rows = [
         {
@@ -1037,6 +1038,10 @@ def render_prefill_txt(args, result):
         {"name": "ep_local_experts", "value": dim["ep_local_experts"]},
         {"name": "tokens_per_expert", "value": dim["tokens_per_expert"]},
         {"name": "local_moe_intermediate", "value": dim["local_moe_intermediate"]},
+        {"name": "noc_frequency_ghz", "value": args.noc_frequency_ghz},
+        {"name": "noc_flit_width_bits", "value": args.flit_width_bits},
+        {"name": "noc_vc_buffer_flits", "value": args.vc_buffer_size},
+        {"name": "noc_vc_buffer_kib_per_vc", "value": f"{vc_buffer_kib:.3f}"},
     ]
     table_columns = [
         "stage",
@@ -1081,11 +1086,11 @@ def render_prefill_txt(args, result):
             "",
             "Notes",
             "- Times are in microseconds.",
+            "- BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.",
             "- Scope is one physical device: one TP shard inside one EP rank on a 4x4 PE array.",
             "- EP ranks process different batch items, so EP ranks are not summed into one device latency.",
             "- MoE gate means expert gate_proj, not router logits; router softmax/topk is not modeled.",
             "- Cross-device TP all-reduce and EP all-to-all are not modeled.",
-            "- No Markdown/CSV/JSON report is emitted by this script; this TXT contains the former CSV table content.",
             "",
         ]
     )
@@ -1220,7 +1225,7 @@ def parse_args():
     parser.add_argument("--swiglu-ops-per-element", type=float, default=8.0)
     parser.add_argument("--noc-frequency-ghz", type=float, default=1.0)
     parser.add_argument("--flit-width-bits", type=int, default=1024)
-    parser.add_argument("--vc-buffer-size", type=int, default=128)
+    parser.add_argument("--vc-buffer-size", type=int, default=16)
     parser.add_argument("--dram-tck-ns", type=float, default=2.0)
     parser.add_argument("--dram-burst-bytes", type=int, default=32)
     parser.add_argument("--ramulator", type=Path, default=RAMULATOR_ROOT / "build" / "ramulator2")

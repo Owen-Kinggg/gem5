@@ -144,7 +144,6 @@ def node_list(values):
 
 
 def booksim_config(args, sources, traffic, packet_flits, batch_size=1):
-    vc_buffer_size = max(args.vc_buffer_size, packet_flits)
     return f"""topology = mesh;
 k = 4;
 n = 2;
@@ -152,7 +151,7 @@ n = 2;
 routing_function = dor;
 
 num_vcs = 8;
-vc_buf_size = {vc_buffer_size};
+vc_buf_size = {args.vc_buffer_size};
 wait_for_tail_credit = 1;
 
 vc_allocator = islip;
@@ -406,7 +405,7 @@ def parse_args():
     parser.add_argument("--compute-utilization", type=float, default=0.8)
     parser.add_argument("--noc-frequency-ghz", type=float, default=1.0)
     parser.add_argument("--flit-width-bits", type=int, default=1024)
-    parser.add_argument("--vc-buffer-size", type=int, default=128)
+    parser.add_argument("--vc-buffer-size", type=int, default=16)
     parser.add_argument("--dram-tck-ns", type=float, default=2.0)
     parser.add_argument("--dram-burst-bytes", type=int, default=32)
     parser.add_argument("--ramulator", type=Path, default=RAMULATOR_ROOT / "build" / "ramulator2")

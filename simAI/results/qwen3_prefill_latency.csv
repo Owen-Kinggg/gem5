@@ -1,5 +1,0 @@
-stage,matrix,per_pe,compute_us,communication_us,dram_load_us,dram_store_us,e2e_conservative_us,e2e_overlap_us
-QKV generation,"[4096,4096]x[4096,2304]","[4096,1024]x[1024,576]",184.32,307.228,7.324,0.47,499.34200000000004,307.69800000000004
-MHA causal attention,"TP-local 16 Q heads, 1 KV head, causal S=4096",1 Q head x full sequence tokens,167.08078125,151.656,0.458,0.0,319.19478125,167.08078125
-Output projection + LN,"[4096,2048]x[2048,4096]","[4096,512]x[512,1024]",166.4,493.13,0.988,0.0,660.5179999999999,495.69
-MoE gate/up/down serial,"32 experts x (2x[256,4096]x[4096,384] + [256,384]x[384,4096])","gate/up 2x[256,1024]x[1024,96], down [256,96]x[96,1024]",184.8,505.024,19.904,15.04,709.7280000000001,689.8240000000001
