@@ -5,6 +5,7 @@
 import argparse
 import csv
 import json
+import random
 import re
 import subprocess
 from dataclasses import asdict, dataclass
@@ -68,6 +69,11 @@ def apply_model_config(args, *, include_attention=True, include_intermediate=Fal
         if args.hidden_size % args.num_attention_heads:
             raise ValueError("hidden_size must be divisible by num_attention_heads")
         args.head_dim = args.hidden_size // args.num_attention_heads
+    if hasattr(args, "vocab_size") and args.vocab_size is None:
+        try:
+            args.vocab_size = int(config["vocab_size"])
+        except KeyError as exc:
+            raise KeyError(f"Model config {args.model_config} is missing vocab_size") from exc
     args.model_name = config.get("_name_or_path", args.model_config.stem)
 
 
@@ -104,6 +110,22 @@ def write_trace(path, operation, byte_count, burst_bytes):
     return requests
 
 
+def embedding_token_ids(seq_len, vocab_size, seed):
+    rng = random.Random(seed)
+    return [rng.randrange(vocab_size) for _ in range(seq_len)]
+
+
+def write_embedding_trace(path, token_ids, hidden_chunk_bytes, burst_bytes):
+    requests = 0
+    with path.open("w", encoding="ascii") as trace:
+        for token_id in token_ids:
+            base = token_id * hidden_chunk_bytes
+            for offset in range(0, hidden_chunk_bytes, burst_bytes):
+                trace.write(f"LD 0x{base + offset:x}\n")
+                requests += 1
+    return requests
+
+
 def run_dram(label, operation, byte_count, args, work_dir):
     trace = work_dir / f"dram_{label}_{operation}.trace"
     requests = write_trace(trace, operation, byte_count, args.dram_burst_bytes)
@@ -130,6 +152,39 @@ def run_dram(label, operation, byte_count, args, work_dir):
         label=label,
         operation=operation,
         bytes=byte_count,
+        requests=requests,
+        cycles=cycles,
+        latency_ns=cycles * args.dram_tck_ns,
+        row_hits=sum_channel_stat(output, "row_hits"),
+        row_misses=sum_channel_stat(output, "row_misses"),
+        row_conflicts=sum_channel_stat(output, "row_conflicts"),
+    )
+
+
+def run_embedding_dram(label, seq_len, vocab_size, hidden_chunk_bytes, args, work_dir):
+    trace = work_dir / f"dram_{label}_embedding.trace"
+    token_ids = embedding_token_ids(seq_len, vocab_size, args.embedding_seed)
+    requests = write_embedding_trace(trace, token_ids, hidden_chunk_bytes, args.dram_burst_bytes)
+    output = run_command(
+        [
+            args.ramulator,
+            "-f",
+            args.ramulator_config,
+            "-p",
+            f"Frontend.path={trace}",
+        ],
+        args.ramulator.parent,
+    )
+    cycles = parse_stat(output, "memory_system_cycles")
+    simulated_requests = parse_stat(output, "total_num_read_requests")
+    if simulated_requests != requests:
+        raise RuntimeError(
+            f"{label}: generated {requests} embedding requests but Ramulator accepted {simulated_requests}"
+        )
+    return DramResult(
+        label=label,
+        operation="embedding",
+        bytes=seq_len * hidden_chunk_bytes,
         requests=requests,
         cycles=cycles,
         latency_ns=cycles * args.dram_tck_ns,

@@ -1,49 +1,57 @@
 Llama Prefill SRAM Overlap Search
 =================================
 
-Physical SRAM/PE  : 1 MiB (1048576 bytes)
-Usable SRAM/PE    : 0.775 MiB (812646 bytes)
+Physical SRAM/PE  : 1.5 MiB (1572864 bytes)
+Usable SRAM/PE    : 1.225 MiB (1284505 bytes)
 Usable model      : 0.90 ratio, 128.0 KiB reserved
 Tile overhead     : 0.015000 us/tile, bank efficiency 0.97
-Peak selected SRAM: 0.773 MiB/PE (FFN gate/up projection)
+Peak selected SRAM: 1.215 MiB/PE (FFN gate/up projection)
 Seq length        : 4096
-SRAM overlap E2E  : 3795.032540 us
+SRAM overlap E2E  : 3759.488797 us
 
 Tile Choices
-+------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+------------------------------------------------------------------------+
-| stage                  | tile         | tiles | sram_mib | streamed_mib | compute_us  | dram_load_us | pipelined_us | note                                                                   |
-+========================+==============+=======+==========+==============+=============+==============+==============+========================================================================+
-| QKV fused projection   | M=192, K=256 |   176 | 0.695312 |    17.250000 |  204.800000 |    14.204000 |   213.857247 | weight tile resident，token input 双缓冲，Q/K/V output staging         |
-| MHA causal attention   | M=128, K=384 |   176 | 0.750000 |     2.000000 |   83.560781 |     0.458000 |    92.144042 | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM              |
-| Output projection      | M=32, K=96   |   384 | 0.761719 |     1.000000 |  163.840000 |     0.990000 |   215.768959 | output projection weight resident，attention output 按 token tile 流入 |
-| FFN gate/up projection | M=32, K=64   |  4096 | 0.773438 |     7.000000 | 1146.880000 |     5.606000 |  1562.541011 | gate/up 两套权重按 K tile 双缓冲，SwiGLU input/output tile staged      |
-| FFN down projection    | M=32, K=32   |  3584 | 0.628906 |     3.500000 |  573.440000 |     2.834000 |   820.509529 | down weight 按 K tile 双缓冲，输出 tile staged                         |
-+------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+------------------------------------------------------------------------+
++------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+--------------------------------------------------------------------------------+
+| stage                  | tile         | tiles | sram_mib | streamed_mib | compute_us  | dram_load_us | pipelined_us | note                                                                           |
++========================+==============+=======+==========+==============+=============+==============+==============+================================================================================+
+| QKV fused projection   | M=192, K=512 |    88 | 1.039062 |     1.250000 |  204.800000 |     1.052000 |   212.466349 | LN output from first column，weight tile resident/stream，Q/K/V output staging |
+| MHA causal attention   | M=192, K=512 |    88 | 1.203125 |     2.000000 |   83.560781 |     0.458000 |    87.470340 | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM                      |
+| Output projection      | M=16, K=256  |   256 | 1.203125 |     1.000000 |  163.840000 |     0.854000 |   198.268909 | output projection weight resident，attention output 按 token tile 流入         |
+| FFN gate/up projection | M=96, K=32   |  2752 | 1.214844 |     7.000000 | 1146.880000 |     5.606000 |  1455.286220 | gate/up 两套权重按 K tile 双缓冲，SwiGLU input/output tile staged              |
+| FFN down projection    | M=48, K=64   |  1204 | 1.074219 |     3.500000 |  573.440000 |     2.834000 |   753.083577 | down weight 按 K tile 双缓冲，输出 tile staged                                 |
++------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+--------------------------------------------------------------------------------+
 
 Overlap Stages
-+------------------------+--------------------------------------------------------------------------------------------------+------------------------------------------------------------------+-------------+
-| stage                  | overlap                                                                                          | sram                                                             | latency_us  |
-+========================+==================================================================================================+==================================================================+=============+
-| QKV                    | input token tile load、QKV weight resident/stream、GEMM compute 与 row-broadcast/reduce 尽量流水 | 峰值 0.695 MiB/PE，低于有效 0.775 MiB                            |  454.684000 |
-| MHA causal attention   | K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM                             | 峰值 0.750 MiB/PE，KV cache 不常驻                               |  112.744000 |
-| Output Projection + LN | attention output token tile、oproj weight load/resident 与 GEMM overlap；LN 参数可预取           | 峰值 0.762 MiB/PE                                                |  842.314000 |
-| FFN Gate/Up            | gate/up weight K tile load 藏在 GEMM tile compute 内                                             | 峰值 0.773 MiB/PE                                                | 1562.541011 |
-| FFN Down               | down weight K tile load 与 down GEMM compute 流水                                                | 峰值 0.629 MiB/PE                                                |  820.509529 |
-| FFN output store       | down output store 可藏在片内 reduce/output movement 后台                                         | 输出 staging 已计入 down tile；不需要整段 [S, hidden_chunk] 常驻 |    0.000000 |
-+------------------------+--------------------------------------------------------------------------------------------------+------------------------------------------------------------------+-------------+
++--------------------------+--------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+-------------+
+| stage                    | overlap                                                                                                | sram                                                                    | latency_us  |
++==========================+========================================================================================================+=========================================================================+=============+
+| Token embedding          | first-column PEs 从本地 3DDRAM embedding shard 按 token id gather；输出直接作为 Initial LayerNorm 输入 | 按 token tile 暂存 [tile, hidden_chunk]，无需整段 embedding output 常驻 |  520.968000 |
+| Initial LayerNorm        | first-column hidden chunks 做 stats reduce/broadcast；结果保留在第一列给 QKV row broadcast             | 只需 first-column input/output chunk、stats 和 LN 参数                  |    6.684000 |
+| QKV                      | LN output row-broadcast、QKV weight resident/stream、GEMM compute 与 column reduce 尽量流水            | 峰值 1.039 MiB/PE，低于有效 1.225 MiB                                   |  454.684000 |
+| MHA causal attention     | K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM                                   | 峰值 1.203 MiB/PE，KV cache 不常驻                                      |  110.779000 |
+| Output Projection        | attention output token tile、oproj weight load/resident 与 GEMM overlap                                | 峰值 1.203 MiB/PE                                                       |  442.396000 |
+| Post-attention LayerNorm | first-row stats reduce/broadcast 后本地 LN；normalized hidden column broadcast 归入 FFN Gate/Up        | 只需 first-row output chunk、stats 和 LN 参数                           |    6.684000 |
+| FFN Gate/Up              | LN output column broadcast 与 gate/up weight K tile load、GEMM tile compute overlap                    | 峰值 1.215 MiB/PE                                                       | 1455.286220 |
+| FFN Down                 | down weight K tile load 与 down GEMM compute 流水                                                      | 峰值 1.074 MiB/PE                                                       |  753.083577 |
+| FFN output store         | down output store 可藏在片内 reduce/output movement 后台                                               | 输出 staging 已计入 down tile；不需要整段 [S, hidden_chunk] 常驻        |    0.000000 |
+| FFN output LayerNorm     | down reduce 后 first-row hidden chunks 做 stats reduce/broadcast 和本地 LN                             | 只需 first-row output chunk、stats 和 LN 参数                           |    6.684000 |
++--------------------------+--------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+-------------+
 
 End-to-End Latency
-+---------------------------+------------+-----------------+-------------+-------------+
-| metric                    | qkv_us     | mha_oproj_ln_us | ffn_us      | e2e_us      |
-+===========================+============+=================+=============+=============+
-| Step5 conservative        | 674.158000 |     1203.906781 | 2654.692000 | 4532.756781 |
-| Step5 overlap lower bound | 454.684000 |      955.058000 | 1722.560000 | 3132.302000 |
-| 1 MiB SRAM tile pipeline  | 454.684000 |      955.058000 | 2385.290540 | 3795.032540 |
-+---------------------------+------------+-----------------+-------------+-------------+
++----------------------------+--------------+---------------+------------+------------+------------+-----------------+-------------+-----------+-------------+
+| metric                     | embedding_us | initial_ln_us | qkv_us     | mha_us     | oproj_us   | post_attn_ln_us | ffn_us      | ffn_ln_us | e2e_us      |
++============================+==============+===============+============+============+============+=================+=============+===========+=============+
+| Conservative               |   520.968000 |      6.820000 | 661.006000 | 194.797781 | 607.090000 |        6.820000 | 3047.926000 |  6.820000 | 5052.247781 |
+| Overlap lower bound        |   520.968000 |      6.684000 | 454.684000 | 110.779000 | 442.396000 |        6.684000 | 1722.560000 |  6.684000 | 3271.439000 |
+| 1.5 MiB SRAM tile pipeline |   520.968000 |      6.684000 | 454.684000 | 110.779000 | 442.396000 |        6.684000 | 2210.609797 |  6.684000 | 3759.488797 |
++----------------------------+--------------+---------------+------------+------------+------------+-----------------+-------------+-----------+-------------+
 
 Modeling Notes
 - BF16 activation/weight and FP32 accumulator are used for SRAM estimates.
 - Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.
 - Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.
+- Token embedding uses one random-gather Ramulator trace per first-column PE; four first-column PE shards run in parallel.
+- Initial LayerNorm output is kept on the first column and feeds QKV row broadcast directly.
+- Post-attention LayerNorm is split from output projection; FFN input column broadcast is counted in FFN Gate/Up.
+- FFN output LayerNorm is modeled on the first-row FFN output chunks without an additional hidden broadcast.
 - GEMM stages stream token/weight tiles instead of keeping the full activation in SRAM.
 - MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.

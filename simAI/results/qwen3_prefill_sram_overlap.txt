@@ -1,52 +1,61 @@
 Qwen3 Prefill SRAM Overlap Search
 ==================================
 
-Physical SRAM/PE  : 2.5 MiB (2621440 bytes)
-Usable SRAM/PE    : 2.125 MiB (2228224 bytes)
+Physical SRAM/PE  : 1.5 MiB (1572864 bytes)
+Usable SRAM/PE    : 1.225 MiB (1284505 bytes)
 Usable model      : 0.90 ratio, 128.0 KiB reserved
 Tile overhead     : 0.015000 us/tile, bank efficiency 0.97
-Peak selected SRAM: 2.062 MiB/PE (MHA causal attention)
+Peak selected SRAM: 1.203 MiB/PE (MHA causal attention)
 Seq length        : 4096
 EP-local experts  : 32
 Tokens per expert : 256
-SRAM overlap E2E  : 1681.542055 us
+SRAM overlap E2E  : 1950.618623 us
 
 Tile Choices
-+------------------------+--------------+-------+----------+--------------+------------+--------------+--------------+------------------------------------------------------------------------------+
-| stage                  | tile         | tiles | sram_mib | streamed_mib | compute_us | dram_load_us | pipelined_us | note                                                                         |
-+========================+==============+=======+==========+==============+============+==============+==============+==============================================================================+
-| QKV fused projection   | M=256, K=512 |    32 | 1.906250 |     9.125000 | 184.320000 |     7.324000 |   190.729494 | weight tile resident，token input 双缓冲，Q/K/V output staging               |
-| MHA causal attention   | M=256, K=768 |    96 | 2.062500 |     2.000000 | 167.080781 |     0.458000 |   173.692999 | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM                    |
-| Output projection      | M=128, K=512 |    32 | 2.000000 |     1.000000 | 163.840000 |     0.988000 |   169.418091 | output projection weight resident，attention output 按 token tile 流入       |
-| MoE gate/up projection | M=256, K=256 |     4 | 0.718750 |     0.375000 |   3.840000 |     0.394000 |     4.117263 | gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged |
-| MoE down projection    | M=128, K=96  |     2 | 1.171875 |     0.187500 |   1.920000 |     0.228000 |     2.328145 | down expert weight 按 K tile 双缓冲，输出 tile staged                        |
-+------------------------+--------------+-------+----------+--------------+------------+--------------+--------------+------------------------------------------------------------------------------+
++------------------------+--------------+-------+----------+--------------+------------+--------------+--------------+--------------------------------------------------------------------------------+
+| stage                  | tile         | tiles | sram_mib | streamed_mib | compute_us | dram_load_us | pipelined_us | note                                                                           |
++========================+==============+=======+==========+==============+============+==============+==============+================================================================================+
+| QKV fused projection   | M=192, K=256 |    88 | 1.101562 |     1.125000 | 184.320000 |     0.988000 |   191.352197 | LN output from first column，weight tile resident/stream，Q/K/V output staging |
+| MHA causal attention   | M=192, K=512 |   176 | 1.203125 |     2.000000 | 167.080781 |     0.458000 |   174.890830 | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM                      |
+| Output projection      | M=96, K=256  |    86 | 1.156250 |     1.000000 | 163.840000 |     0.854000 |   176.788025 | output projection weight resident，attention output 按 token tile 流入         |
+| MoE gate/up projection | M=256, K=256 |     4 | 0.718750 |     0.375000 |   3.840000 |     0.394000 |     4.117263 | gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged   |
+| MoE down projection    | M=128, K=96  |     2 | 1.171875 |     0.187500 |   1.920000 |     0.228000 |     2.328145 | down expert weight 按 K tile 双缓冲，输出 tile staged                          |
++------------------------+--------------+-------+----------+--------------+------------+--------------+--------------+--------------------------------------------------------------------------------+
 
 Overlap Stages
-+------------------------+----------------------------------------------------------------------------------------------------+------------------------------------------------------------------+------------+
-| stage                  | overlap                                                                                            | sram                                                             | latency_us |
-+========================+====================================================================================================+==================================================================+============+
-| QKV                    | input token tile load、QKV weight resident/stream、GEMM compute 与 row-broadcast/reduce 尽量流水   | 峰值 1.906 MiB/PE，低于有效 2.125 MiB                            | 307.698000 |
-| MHA causal attention   | K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM                               | 峰值 2.062 MiB/PE，KV cache 不常驻                               | 173.692999 |
-| Output Projection + LN | attention output token tile、oproj weight load/resident 与 GEMM overlap；LN 参数可预取             | 峰值 2.000 MiB/PE                                                | 495.690000 |
-| MoE Gate/Up            | gate/up expert weight K tile load 藏在 GEMM tile compute 内                                        | 峰值 0.719 MiB/PE                                                |   4.117263 |
-| MoE Down               | gate-to-down communication 期间可预取 down weight；down GEMM 等 activation 到位后执行              | 峰值 1.172 MiB/PE                                                |   2.100145 |
-| MoE per expert total   | gate/up tile pipeline、SwiGLU、gate-to-down communication、down tile pipeline、output reduce/store | 输出 staging 已计入 down tile；不需要整段 expert activation 常驻 |  22.014408 |
-+------------------------+----------------------------------------------------------------------------------------------------+------------------------------------------------------------------+------------+
++--------------------------+--------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+------------+
+| stage                    | overlap                                                                                                | sram                                                                    | latency_us |
++==========================+========================================================================================================+=========================================================================+============+
+| Token embedding          | first-column PEs 从本地 3DDRAM embedding shard 按 token id gather；输出直接作为 Initial LayerNorm 输入 | 按 token tile 暂存 [tile, hidden_chunk]，无需整段 embedding output 常驻 | 263.748000 |
+| Initial LayerNorm        | first-column hidden chunks 做 stats reduce/broadcast；结果保留在第一列给 QKV row broadcast             | 只需 first-column input/output chunk、stats 和 LN 参数                  |   4.124000 |
+| QKV                      | LN output row-broadcast、QKV weight resident/stream、GEMM compute 与 column reduce 尽量流水            | 峰值 1.102 MiB/PE，低于有效 1.225 MiB                                   | 307.698000 |
+| MHA causal attention     | K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM                                   | 峰值 1.203 MiB/PE，KV cache 不常驻                                      | 174.890830 |
+| Output Projection        | attention output token tile、oproj weight load/resident 与 GEMM overlap                                | 峰值 1.156 MiB/PE                                                       | 294.940000 |
+| Post-attention LayerNorm | first-row stats reduce/broadcast 后本地 LN；normalized hidden column broadcast 归入 MoE Gate/Up        | 只需 first-row output chunk、stats 和 LN 参数                           |   4.124000 |
+| MoE Gate/Up              | 首个 expert 前的 LN output column broadcast 与 gate/up expert weight load、GEMM tile compute overlap   | 峰值 0.719 MiB/PE                                                       | 196.626000 |
+| MoE Down                 | gate-to-down communication 期间可预取 down weight；down GEMM 等 activation 到位后执行                  | 峰值 1.172 MiB/PE                                                       |   2.100145 |
+| MoE per expert total     | gate/up tile pipeline、SwiGLU、gate-to-down communication、down tile pipeline、output reduce/store     | 输出 staging 已计入 down tile；不需要整段 expert activation 常驻        |  22.014408 |
+| MoE output LayerNorm     | MoE down/recombine 后 first-row hidden chunks 做 stats reduce/broadcast 和本地 LN                      | 只需 first-row output chunk、stats 和 LN 参数                           |   4.124000 |
++--------------------------+--------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+------------+
 
 End-to-End Latency
-+-------------------------------+------------+-----------------+------------+-------------+
-| metric                        | qkv_us     | mha_oproj_ln_us | moe_us     | e2e_us      |
-+===============================+============+=================+============+=============+
-| Step7 conservative serial MoE | 499.342000 |      975.684781 | 709.728000 | 2184.754781 |
-| Step7 overlap lower bound     | 307.698000 |      662.770781 | 689.824000 | 1660.292781 |
-| 2.5 MiB SRAM tile pipeline    | 307.698000 |      669.382999 | 704.461056 | 1681.542055 |
-+-------------------------------+------------+-----------------+------------+-------------+
++-------------------------------+--------------+---------------+------------+------------+------------+-----------------+------------+-----------+-------------+
+| metric                        | embedding_us | initial_ln_us | qkv_us     | mha_us     | oproj_us   | post_attn_ln_us | moe_us     | moe_ln_us | e2e_us      |
++===============================+==============+===============+============+============+============+=================+============+===========+=============+
+| Step7 conservative serial MoE |   263.748000 |      4.258000 | 493.006000 | 315.166781 | 459.634000 |        4.258000 | 906.354000 |  4.258000 | 2450.682781 |
+| Step7 overlap lower bound     |   263.748000 |      4.124000 | 307.698000 | 167.080781 | 294.940000 |        4.124000 | 882.610000 |  4.124000 | 1928.448781 |
+| 1.5 MiB SRAM tile pipeline    |   263.748000 |      4.124000 | 307.698000 | 174.890830 | 294.940000 |        4.124000 | 896.969793 |  4.124000 | 1950.618623 |
++-------------------------------+--------------+---------------+------------+------------+------------+-----------------+------------+-----------+-------------+
 
 Modeling Notes
 - BF16 activation/weight and FP32 accumulator are used for SRAM estimates.
 - Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.
 - Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.
+- Token embedding uses one random-gather Ramulator trace per first-column PE; four first-column PE shards run in parallel.
+- Initial LayerNorm output is kept on the first column and feeds QKV row broadcast directly.
+- Post-attention LayerNorm is split from output projection; MoE input column broadcast is counted in MoE Gate/Up.
+- MoE output LayerNorm is modeled on first-row output chunks without an additional hidden broadcast.
+- MoE per expert total excludes the one-time LN output column broadcast; MoE SRAM total includes it in the first expert's Gate/Up stage.
 - GEMM stages stream token/weight tiles instead of keeping full activations in SRAM.
 - MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.
 - MoE SRAM latency is evaluated per expert, then multiplied by EP-local experts under the existing serial-expert assumption.

@@ -8,6 +8,7 @@ Dimensions
 | model                    | meta-llama/Llama-2-70b-hf |
 | batch                    |                         1 |
 | seq_len                  |                      4096 |
+| vocab_size               |                     32000 |
 | hidden_size              |                      8192 |
 | intermediate_size        |                     28672 |
 | tp                       |                         8 |
@@ -20,28 +21,41 @@ Dimensions
 +--------------------------+---------------------------+
 
 Latency Table
-+------------------------+----------------------------------------------+------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
-| stage                  | matrix                                       | per_pe                                                     | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
-+========================+==============================================+============================================================+=============+==================+==============+===============+=====================+================+
-| QKV generation         | [4096,8192]x[8192,1280]                      | [4096,2048]x[2048,320]                                     |  204.800000 |       454.684000 |    14.204000 |      0.470000 |          674.158000 |     454.684000 |
-| MHA causal attention   | TP-local 8 Q heads, 1 KV head, causal S=4096 | 1 Q head x interleaved query shard <= 2048 tokens          |   83.560781 |       110.779000 |     0.458000 |      0.000000 |          194.797781 |     110.779000 |
-| Output projection + LN | [4096,1024]x[1024,8192]                      | [4096,256]x[256,2048]                                      |  168.960000 |       837.194000 |     0.990000 |      0.000000 |         1007.144000 |     842.314000 |
-| FFN gate/up/down       | [4096,8192] -> [4096,3584] -> [4096,8192]    | gate/up [4096,2048]x[2048,896], down [4096,896]x[896,2048] | 1722.560000 |       909.350000 |     8.440000 |     14.342000 |         2654.692000 |    1722.560000 |
-+------------------------+----------------------------------------------+------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
++--------------------------+----------------------------------------------+-------------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+| stage                    | matrix                                       | per_pe                                                                                          | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
++==========================+==============================================+=================================================================================================+=============+==================+==============+===============+=====================+================+
+| Token embedding          | token_ids[4096] gather embedding[32000,8192] | first-column PE local shard [32000,2048], output [4096,2048]                                    |    0.000000 |         0.000000 |   520.968000 |      0.000000 |          520.968000 |     520.968000 |
+| Initial LayerNorm        | hidden[4096,8192] first-column chunks        | [4096,2048] on first-column PE                                                                  |    5.120000 |         1.564000 |     0.136000 |      0.000000 |            6.820000 |       6.684000 |
+| QKV generation           | [4096,8192]x[8192,1280]                      | [4096,2048]x[2048,320]                                                                          |  204.800000 |       454.684000 |     1.052000 |      0.470000 |          661.006000 |     454.684000 |
+| MHA causal attention     | TP-local 8 Q heads, 1 KV head, causal S=4096 | 1 Q head x interleaved query shard <= 2048 tokens                                               |   83.560781 |       110.779000 |     0.458000 |      0.000000 |          194.797781 |     110.779000 |
+| Output projection        | [4096,1024]x[1024,8192]                      | [4096,256]x[256,2048]                                                                           |  163.840000 |       442.396000 |     0.854000 |      0.000000 |          607.090000 |     442.396000 |
+| Post-attention LayerNorm | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                                                     |    5.120000 |         1.564000 |     0.136000 |      0.000000 |            6.820000 |       6.684000 |
+| FFN gate/up/down         | [4096,8192] -> [4096,3584] -> [4096,8192]    | gate/up [4096,2048]x[2048,896], down [4096,896]x[896,2048], includes LN output column broadcast | 1722.560000 |      1302.584000 |     8.440000 |     14.342000 |         3047.926000 |    1722.560000 |
+| FFN output LayerNorm     | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                                                     |    5.120000 |         1.564000 |     0.136000 |      0.000000 |            6.820000 |       6.684000 |
++--------------------------+----------------------------------------------+-------------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
 
 Summary
-+-------------------------------+-------------+
-| item                          | latency_us  |
-+===============================+=============+
-| QKV conservative              |  674.158000 |
-| MHA + OProj + LN conservative | 1201.941781 |
-| FFN conservative              | 2654.692000 |
-| E2E conservative              | 4530.791781 |
-| E2E overlap lower bound       | 3130.337000 |
-+-------------------------------+-------------+
++---------------------------------------+-------------+
+| item                                  | latency_us  |
++=======================================+=============+
+| Token embedding                       |  520.968000 |
+| Initial LayerNorm conservative        |    6.820000 |
+| QKV conservative                      |  661.006000 |
+| MHA conservative                      |  194.797781 |
+| Output Projection conservative        |  607.090000 |
+| Post-attention LayerNorm conservative |    6.820000 |
+| FFN conservative                      | 3047.926000 |
+| FFN output LayerNorm conservative     |    6.820000 |
+| E2E conservative                      | 5052.247781 |
+| E2E overlap lower bound               | 3271.439000 |
++---------------------------------------+-------------+
 
 Notes
 - Times are in microseconds.
 - BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.
 - Conservative E2E serializes DRAM, NoC, compute, and store within each stage.
-- Overlap lower bound uses max(load, communication, compute, store) per stage; dependent LN compute remains after output projection.
+- Token embedding uses a deterministic synthetic random token-id trace over each first-column PE's compact local embedding shard.
+- Initial LayerNorm leaves normalized hidden chunks on the first column, so QKV reuses them instead of reloading input activations from DRAM.
+- Post-attention LayerNorm includes stats exchange and local norm/gamma/beta; the normalized hidden column broadcast is counted in FFN gate/up.
+- FFN output LayerNorm is modeled after down output column reduce with first-row chunks; no extra hidden output broadcast is included.
+- Overlap lower bound uses max(load, communication, compute, store) per stage; dependent LN compute remains after LayerNorm stats exchange.

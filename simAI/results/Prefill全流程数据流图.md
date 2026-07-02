@@ -31,7 +31,10 @@ TP-local FFN intermediate = 3584
 当前 prefill 建模口径：
 
 - GEMM 类算子沿用 HeLioS Fig. 11 / Fig. 13：token 维 `S` 保持完整，feature 维在 4x4 PE 上切分。
+- 起始 LayerNorm 在第一列 4 个 PE 上完成，normalized hidden chunk 仍留在第一列，随后直接作为 QKV row broadcast 的输入。
 - MHA 先按 TP=8 切成单 device 的 `8Q + 1KV`，再采用 `8 Q heads x 2 个交错 query-token shard` 映射到 16 个 PE。
+- Output projection 后的 LayerNorm 已从 output projection 阶段拆出；给 FFN gate/up 的 normalized hidden column broadcast 计入 FFN gate/up。
+- FFN down output 后再建模一次 LayerNorm；当前只计第一行 hidden chunks 上的 stats reduce/broadcast 和本地 norm，不再额外计后续 hidden broadcast。
 - 跨 TP device 的 all-reduce 没有计入，本文只画单个 4x4 PE array 内部的数据流。
 
 ## 统一画图记号
@@ -65,14 +68,23 @@ column c    对 P0c/P1c/P2c/P3c 做垂直 reduce，得到最终 Cc
 
 | 阶段 | PE row 表示 | PE column 表示 | Reduce / 重排后的 ownership |
 |---|---|---|---|
+| Initial LayerNorm | 第一列 hidden chunk `Xr[4096,2048]` | 不使用 column 并行 | 第一列保持 `NormX0..NormX3` |
 | QKV projection | hidden input chunk `Xr[4096,2048]` | QKV output chunk `Yc[4096,320]` | 每列得到一个 `Yc` |
 | Causal MHA | column-local QKV roots | 同一 root 的 2 个 Q heads x 偶/奇 query-token shard | 每个 PE 持有 `O[2048,1,128]` |
 | Output projection | attention input chunk `Or[4096,256]` | hidden output chunk `Hc[4096,2048]` | 第一行持有 `H0..H3` |
-| FFN gate/up | intermediate output chunk `Ir[4096,896]` | hidden input chunk `NHc[4096,2048]` | 第一列持有 `Act0..Act3` |
+| Post-attention LayerNorm | 第一行 hidden chunk `Hc[4096,2048]` | 不使用 GEMM column 并行 | 第一行保持 `NH0..NH3` |
+| FFN gate/up | intermediate output chunk `Ir[4096,896]` | hidden input chunk `NHc[4096,2048]` | 先做 `NH0..NH3` column broadcast，再由第一列持有 `Act0..Act3` |
 | FFN down | intermediate input chunk `Actr[4096,896]` | hidden output chunk `Hc[4096,2048]` | 第一行持有 `H0..H3` |
+| FFN output LayerNorm | 第一行 hidden chunk `Hc[4096,2048]` | 不使用 GEMM column 并行 | 第一行保持 normalized layer output chunks |
 
 ```text
 Input X[S,8192]
+  |
+  | 0. Initial LayerNorm
+  |    input/output: first-column Xr[S,2048]
+  |    comm : first-column stats reduce + broadcast
+  v
+NormX[S,8192] first-column chunks
   |
   | 1. QKV projection, Fig.11 GEMM
   |    per PE: X[S,2048] x Wqkv[2048,320]
@@ -87,19 +99,67 @@ TP-local Q[S,8,128], K[S,1,128], V[S,1,128]
   v
 Attention O[S,1024] in Fig.11 input layout
   |
-  | 3. Output projection + LayerNorm
+  | 3a. Output projection
   |    per PE: O[S,256] x Wo[256,2048]
-  |    comm : row input broadcast + column reduce + LN stats + column broadcast
+  |    comm : row input broadcast + column reduce
   v
-NormHidden[S,8192]
+Hidden[S,8192] first-row chunks
+  |
+  | 3b. Post-attention LayerNorm
+  |    comm : stats reduce/broadcast
+  v
+NormHidden[S,8192] first-row chunks
   |
   | 4. FFN gate/up/down, Fig.13(b) + Fig.11
   |    gate/up per PE: X[S,2048] x W[2048,896]
   |    down    per PE: A[S,896]  x W[896,2048]
-  |    comm : row reduce + row broadcast + column reduce
+  |    comm : normalized hidden column broadcast + row reduce + row broadcast + column reduce
   v
-Layer output partial[S,8192]
+Layer output[S,8192] first-row chunks
+  |
+  | 5. FFN output LayerNorm
+  |    comm : first-row stats reduce + broadcast
+  v
+NormLayerOutput[S,8192]
 ```
+
+## 0. Initial LayerNorm
+
+起始 LayerNorm 的输入已经按 hidden feature 切成 4 份，放在第一列：
+
+```text
+PE(0,0): X0 [4096,2048]
+PE(1,0): X1 [4096,2048]
+PE(2,0): X2 [4096,2048]
+PE(3,0): X3 [4096,2048]
+```
+
+LayerNorm 统计通信：
+
+```text
+1. 每个第一列 PE 计算 local sum/sumsq，shape [4096]
+2. 第一列垂直方向 reduce 到 PE(0,0)，得到全 hidden 统计
+3. PE(0,0) 沿第一列 broadcast stats
+4. 第一列 PE 本地完成 norm/gamma/beta
+```
+
+完成后，normalized hidden chunk 仍留在第一列，直接接 QKV projection 的 row broadcast：
+
+```text
+PE(0,0): NormX0 [4096,2048]
+PE(1,0): NormX1 [4096,2048]
+PE(2,0): NormX2 [4096,2048]
+PE(3,0): NormX3 [4096,2048]
+```
+
+通信量级：
+
+| 通信 | 延时 |
+|---|---:|
+| initial LayerNorm stats reduce | 0.778 us |
+| initial LayerNorm stats broadcast | 0.786 us |
+
+LayerNorm 本地 compute 为 5.120 us；参数 load 为 0.136 us。
 
 ## 1. QKV Projection
 
@@ -331,10 +391,10 @@ MHA 通信量级：
 |---|---:|---:|
 | Q scatter | 524,288 bytes | 16.432 us |
 | K/V row all-gather + column broadcast | 524,288 / 2,097,152 bytes | 73.758 us |
-| Attention output gather | 524,288 bytes | 22.554 us |
-| MHA communication total | - | 112.744 us |
+| Attention output gather | 524,288 bytes | 20.589 us |
+| MHA communication total | - | 110.779 us |
 
-## 3. Output Projection + LayerNorm
+## 3. Output Projection 和 Post-attention LayerNorm
 
 ### Output projection PE 切分
 
@@ -396,7 +456,7 @@ row3  PE(3,0): O3[4096,256] * Wo30[256,2048] -> H0p[4096,2048]
    Hc = PE(0,c).partial + PE(1,c).partial + PE(2,c).partial + PE(3,c).partial
 ```
 
-### LayerNorm 数据流
+### Post-attention LayerNorm 数据流
 
 Column reduce 后，4 个 hidden chunk 位于第一行：
 
@@ -414,27 +474,29 @@ LayerNorm 统计通信：
 2. 第一行水平方向 reduce 到 root，得到全 hidden 统计
 3. root 水平方向 broadcast stats 给第一行 4 个 PE
 4. 第一行 PE 本地完成 norm/gamma/beta
-5. NormHidden chunk 沿 column broadcast 到所有 PE，给 FFN gate/up 使用
 ```
 
 完成后阵列状态：
 
 ```text
 row0  NH0[4096,2048]  NH1[4096,2048]  NH2[4096,2048]  NH3[4096,2048]
-row1  NH0[4096,2048]  NH1[4096,2048]  NH2[4096,2048]  NH3[4096,2048]
-row2  NH0[4096,2048]  NH1[4096,2048]  NH2[4096,2048]  NH3[4096,2048]
-row3  NH0[4096,2048]  NH1[4096,2048]  NH2[4096,2048]  NH3[4096,2048]
 ```
 
-Output projection + LayerNorm 通信量级：
+Output projection 通信量级：
 
 | 通信 | 延时 |
 |---|---:|
 | output projection input row broadcast | 49.170 us |
 | output projection output column reduce | 393.226 us |
+
+Post-attention LayerNorm 通信量级：
+
+| 通信 | 延时 |
+|---|---:|
 | LayerNorm stats reduce | 0.778 us |
 | LayerNorm stats broadcast | 0.786 us |
-| LayerNorm output column broadcast | 393.234 us |
+
+LayerNorm 本地 compute 为 5.120 us；参数 load 为 0.136 us。此处只把 stats exchange 和本地 norm 算在 Post-attention LayerNorm；`NormHidden[4096,2048]` hidden chunk 的 column broadcast 作为 FFN gate/up 的输入准备计入下一节。
 
 ## 4. FFN Gate/Up/Down
 
@@ -457,6 +519,15 @@ I3 = [:, 2688:3584]
 ```
 
 Gate/Up 使用 Fig.13(b) 的“转置式”切分：输入 hidden chunk 在 column 上，输出 intermediate chunk 在 row 上。
+
+Post-attention LayerNorm 后，`NH0..NH3` 仍在第一行。进入 gate/up 前，先把这 4 个 normalized hidden chunk 沿 column broadcast 到所有 PE row：
+
+```text
+column0: NH0 from PE(0,0) -> PE(1,0), PE(2,0), PE(3,0)
+column1: NH1 from PE(0,1) -> PE(1,1), PE(2,1), PE(3,1)
+column2: NH2 from PE(0,2) -> PE(1,2), PE(2,2), PE(3,2)
+column3: NH3 from PE(0,3) -> PE(1,3), PE(2,3), PE(3,3)
+```
 
 | 维度 | 切分方式 | 每份 shape | PE ownership |
 |---|---|---|---|
@@ -593,23 +664,71 @@ FFN 通信量级：
 
 | 通信 | 延时 |
 |---|---:|
+| LN output column broadcast | 393.234 us |
 | gate/up horizontal reduce | 344.074 us |
 | down input row broadcast | 172.050 us |
 | down output column reduce | 393.226 us |
+
+## 5. FFN output LayerNorm
+
+Down projection 的 column reduce 后，4 个 layer output hidden chunk 位于第一行：
+
+```text
+PE(0,0): H0 [4096,2048]
+PE(0,1): H1 [4096,2048]
+PE(0,2): H2 [4096,2048]
+PE(0,3): H3 [4096,2048]
+```
+
+当前模型在这里补一次 FFN output LayerNorm：
+
+```text
+1. 每个第一行 PE 计算 local sum/sumsq，shape [4096]
+2. 第一行水平方向 reduce 到 PE(0,0)，得到全 hidden 统计
+3. PE(0,0) 沿第一行 broadcast stats
+4. 第一行 PE 本地完成 norm/gamma/beta
+```
+
+完成后，normalized layer output chunks 保留在第一行：
+
+```text
+PE(0,0): NormH0 [4096,2048]
+PE(0,1): NormH1 [4096,2048]
+PE(0,2): NormH2 [4096,2048]
+PE(0,3): NormH3 [4096,2048]
+```
+
+通信量级：
+
+| 通信 | 延时 |
+|---|---:|
+| FFN output LayerNorm stats reduce | 0.778 us |
+| FFN output LayerNorm stats broadcast | 0.786 us |
+
+LayerNorm 本地 compute 为 5.120 us；参数 load 为 0.136 us。当前不额外计 normalized output 的 hidden broadcast。
 
 ## 通信路径汇总
 
 | 阶段 | PE mapping | 必要通信 | 当前通信延时 |
 |---|---|---|---:|
+| Initial LayerNorm | first-column hidden chunks | first-column stats reduce + broadcast | 1.564 us |
 | QKV projection | row 切 `H_in=8192`，col 切 `QKV_out=1280` | input row broadcast + output column reduce | 454.684 us |
-| MHA causal attention | TP-local 8Q+1KV；每 Q head 占 2 PE，交错切 query token，column-local 摆放 | Q scatter + K/V all-gather/broadcast + O gather | 112.744 us |
-| Output projection + LN | row 切 attention dim，col 切 hidden dim | input row broadcast + output column reduce + LN stats + LN output column broadcast | 837.194 us |
-| FFN gate/up/down | gate/up row 切 intermediate，down row 切 intermediate、col 切 hidden | gate/up row reduce + down row broadcast + down column reduce | 909.350 us |
+| MHA causal attention | TP-local 8Q+1KV；每 Q head 占 2 PE，交错切 query token，column-local 摆放 | Q scatter + K/V all-gather/broadcast + O gather | 110.779 us |
+| Output projection | row 切 attention dim，col 切 hidden dim | input row broadcast + output column reduce | 442.396 us |
+| Post-attention LayerNorm | first-row hidden chunks | stats reduce/broadcast | 1.564 us |
+| FFN gate/up/down | gate/up row 切 intermediate，down row 切 intermediate、col 切 hidden | LN output column broadcast + gate/up row reduce + down row broadcast + down column reduce | 1302.584 us |
+| FFN output LayerNorm | first-row hidden chunks | first-row stats reduce + broadcast | 1.564 us |
 
 ## 端到端数据 layout 变化
 
 ```text
 X[S,8192]
+  |
+  | Initial LayerNorm:
+  |   first-column hidden chunks [2048]
+  v
+NormX:
+  4 hidden chunks [S,2048] on first column
   |
   | QKV Fig.11:
   |   row = hidden input chunk [2048]
@@ -635,10 +754,17 @@ O_query_head_shards:
 O_for_oproj:
   4 x O_chunk[S,256]
   |
-  | output projection Fig.11 + LayerNorm Fig.13(c)
+  | output projection Fig.11
+  v
+Hidden:
+  4 hidden chunks [S,2048] on first row
+  |
+  | post-attention LayerNorm Fig.13(c)
   v
 NormHidden:
-  4 hidden chunks [S,2048], broadcast to all rows
+  4 hidden chunks [S,2048] on first row
+  |
+  | column broadcast to all rows
   |
   | FFN gate/up Fig.13(b)
   v
@@ -647,8 +773,13 @@ Act:
   |
   | down projection Fig.11
   v
-Layer output partial:
-  4 hidden chunks [S,2048]
+Layer output:
+  4 hidden chunks [S,2048] on first row
+  |
+  | FFN output LayerNorm
+  v
+NormLayerOutput:
+  4 hidden chunks [S,2048] on first row
 ```
 
 ## 为什么采用 Q-head × 交错 query-token mapping
@@ -671,4 +802,4 @@ TP=8 后单个 array 只有 8 个 Q heads；若只按 head 切分，会有 8 个
 3. attention 输出 gather 回 Fig.11 GEMM layout
 ```
 
-在 `S=4096` 的当前结果里，这三项通信合计 `112.744 us`，高于单 PE causal attention 计算时间 `83.561 us`，所以修正后的 MHA overlap 下界主要是片内通信受限。
+在 `S=4096` 的当前结果里，这三项通信合计 `110.779 us`，高于单 PE causal attention 计算时间 `83.561 us`，所以修正后的 MHA overlap 下界主要是片内通信受限。

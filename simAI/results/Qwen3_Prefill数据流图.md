@@ -37,36 +37,45 @@ row3    PE(3,0)     PE(3,1)     PE(3,2)     PE(3,3)
 ```mermaid
 flowchart TD
     X["EP-local input X<br/>[S=4096, H=4096]"]
+    InitLN["0. Initial LayerNorm<br/>first-column chunks<br/>[4096,1024] per PE"]
     QKV["1. QKV projection<br/>[4096,4096] x [4096,2304]<br/>per PE [4096,1024] x [1024,576]"]
     Q["TP-local Q<br/>[4096,16,128]"]
     KV["TP-local K/V<br/>K [4096,1,128]<br/>V [4096,1,128]"]
     MHA["2. Causal MHA<br/>16 Q heads on 16 PE<br/>per PE 1 Q head x full sequence"]
     O["Attention output O<br/>[4096,2048]"]
-    OProj["3. Output projection + LN<br/>[4096,2048] x [2048,4096]<br/>per PE [4096,512] x [512,1024]"]
-    NH["NormHidden<br/>[4096,4096] chunks broadcast to all PE rows"]
+    OProj["3a. Output projection<br/>[4096,2048] x [2048,4096]<br/>per PE [4096,512] x [512,1024]"]
+    PostLN["3b. Post-attention LayerNorm<br/>first-row chunks"]
+    NH["NormHidden<br/>[4096,4096] first-row chunks"]
     Router["Router/topk result assumed<br/>not modeled as compute"]
-    MoE["4. EP-local MoE<br/>32 experts serial<br/>each expert 256 routed tokens"]
+    MoE["4. EP-local MoE<br/>includes NH column broadcast<br/>32 experts serial"]
+    MoeLN["5. MoE output LayerNorm<br/>first-row chunks"]
     Y["Layer output shard<br/>[tokens,4096] per expert output"]
 
-    X --> QKV
+    X --> InitLN
+    InitLN --> QKV
     QKV --> Q
     QKV --> KV
     Q --> MHA
     KV --> MHA
     MHA --> O
     O --> OProj
-    OProj --> NH
+    OProj --> PostLN
+    PostLN --> NH
     NH --> Router
     Router --> MoE
-    MoE --> Y
+    MoE --> MoeLN
+    MoeLN --> Y
 ```
 
 | 阶段 | PE row 表示 | PE column 表示 | 主要通信 | 当前通信延时 |
 |---|---|---|---|---:|
+| Initial LayerNorm | first-column hidden chunks `Xr[4096,1024]` | 不使用 column 并行 | first-column stats reduce + broadcast | 1.564 us |
 | QKV projection | hidden input chunk `Xr[4096,1024]` | QKV output chunk `Yc[4096,576]` | input row broadcast + output column reduce | 307.228 us |
-| MHA causal attention | Q head offset inside each QKV column | QKV column group / 4 Q heads | Q scatter + K/V all-gather/broadcast + O gather | 151.656 us |
-| Output projection + LN | attention input chunk `Or[4096,512]` | hidden output chunk `Hc[4096,1024]` | O row broadcast + hidden column reduce + LN stats + LN output column broadcast | 493.130 us |
-| MoE gate/up/down | local intermediate chunk `Ir[256,96]` | hidden chunk `Xc[256,1024]` | gate/up row reduce + down row broadcast + down column reduce | 505.024 us |
+| MHA causal attention | Q head offset inside each QKV column | QKV column group / 4 Q heads | Q scatter + K/V all-gather/broadcast + O gather | 147.628 us |
+| Output projection | attention input chunk `Or[4096,512]` | hidden output chunk `Hc[4096,1024]` | O row broadcast + hidden column reduce | 294.940 us |
+| Post-attention LayerNorm | first-row hidden chunks `Hc[4096,1024]` | 不使用 column 并行 | stats reduce/broadcast | 1.564 us |
+| MoE gate/up/down | local intermediate chunk `Ir[256,96]` | hidden chunk `Xc[256,1024]` | LN output column broadcast + gate/up row reduce + down row broadcast + down column reduce | 701.650 us |
+| MoE output LayerNorm | first-row hidden chunks `Hc[4096,1024]` | 不使用 column 并行 | first-row stats reduce + broadcast | 1.564 us |
 
 ## 1. QKV Projection
 
@@ -230,7 +239,7 @@ PE(3,0): O3 = O[:, 1536:2048] = heads h12-h15
 | K/V column broadcast | full `K/V[4096,2,128]` | 49.170 us |
 | O gather to output projection layout | `O_head[4096,128]` per PE | 45.082 us |
 
-## 3. Output Projection + LayerNorm
+## 3. Output Projection 和 Post-attention LayerNorm
 
 Output projection：
 
@@ -286,19 +295,15 @@ flowchart LR
     Hred["column reduce<br/>Hc = sum_r Hcp"]
     LNstats["LayerNorm stats<br/>first-row horizontal reduce/broadcast"]
     LNlocal["local norm + gamma/beta<br/>on first row"]
-    NHbcast["column broadcast<br/>NormHidden chunks to all rows"]
-    NHall["all rows own NH0..NH3<br/>ready for MoE gate/up"]
+    NHrow["first row owns NH0..NH3<br/>broadcast counted in MoE"]
 
-    Oleft --> ORB --> GEMM --> Hred --> LNstats --> LNlocal --> NHbcast --> NHall
+    Oleft --> ORB --> GEMM --> Hred --> LNstats --> LNlocal --> NHrow
 ```
 
 LayerNorm 之后的阵列状态：
 
 ```text
 row0  NH0[4096,1024]  NH1[4096,1024]  NH2[4096,1024]  NH3[4096,1024]
-row1  NH0[4096,1024]  NH1[4096,1024]  NH2[4096,1024]  NH3[4096,1024]
-row2  NH0[4096,1024]  NH1[4096,1024]  NH2[4096,1024]  NH3[4096,1024]
-row3  NH0[4096,1024]  NH1[4096,1024]  NH2[4096,1024]  NH3[4096,1024]
 ```
 
 通信量：
@@ -309,7 +314,8 @@ row3  NH0[4096,1024]  NH1[4096,1024]  NH2[4096,1024]  NH3[4096,1024]
 | output projection column reduce | `Hc[4096,1024]` partial | 196.618 us |
 | LayerNorm stats reduce | `sum/sumsq[4096]` | 0.778 us |
 | LayerNorm stats broadcast | `stats[4096]` | 0.786 us |
-| LayerNorm output column broadcast | `NHc[4096,1024]` | 196.626 us |
+
+LayerNorm 本地 compute 为 2.560 us；参数 load 为 0.134 us。`NHc[4096,1024]` 的 column broadcast 不计在 Post-attention LayerNorm，作为 MoE gate/up 的输入准备计入下一节。
 
 ## 4. MoE Gate/Up/Down
 
@@ -323,6 +329,15 @@ tokens per expert = 256
 下面画一个 expert 的数据流；`group_size=1` 时这张图串行重复 32 次。
 
 ### 4.1 Gate + Up
+
+Post-attention LayerNorm 后，`NH0..NH3` 仍在第一行。进入 MoE gate/up 前，先把这 4 个 normalized hidden chunk 沿 column broadcast 到所有 PE row。该 full-sequence broadcast 是每层一次，不随 32 个 local experts 重复计数：
+
+```text
+column0: NH0 from PE(0,0) -> PE(1,0), PE(2,0), PE(3,0)
+column1: NH1 from PE(0,1) -> PE(1,1), PE(2,1), PE(3,1)
+column2: NH2 from PE(0,2) -> PE(1,2), PE(2,2), PE(3,2)
+column3: NH3 from PE(0,3) -> PE(1,3), PE(2,3), PE(3,3)
+```
 
 单 expert 的 gate/up：
 
@@ -478,15 +493,32 @@ MoE serial baseline 的通信量：
 
 | 通信 | 单 expert 延时 | 32 experts 总延时 |
 |---|---:|---:|
+| LN output column broadcast | 196.626 us | 196.626 us |
 | gate/up horizontal reduce | 2.314 us | 74.048 us |
 | down input row broadcast | 1.170 us | 37.440 us |
 | down output column reduce | 12.298 us | 393.536 us |
-| MoE communication total | 15.782 us | 505.024 us |
+| MoE communication total | 15.782 us | 701.650 us |
+
+## 5. MoE output LayerNorm
+
+MoE down/recombine 后，layer output hidden chunks 位于第一行。当前模型在这里补一次 MoE output LayerNorm，口径与 Post-attention LayerNorm 相同：只计 first-row stats reduce/broadcast、本地 norm/gamma/beta，不额外计后续 hidden broadcast。
+
+| 通信 | 延时 |
+|---|---:|
+| MoE output LayerNorm stats reduce | 0.778 us |
+| MoE output LayerNorm stats broadcast | 0.786 us |
+
+LayerNorm 本地 compute 为 2.560 us；参数 load 为 0.134 us。
 
 ## 端到端 Layout 变化
 
 ```text
 X[S,4096]
+  |
+  | initial LayerNorm on first-column chunks
+  v
+NormX:
+  4 hidden chunks [S,1024] on first column
   |
   | QKV Fig. 11:
   |   row = hidden input chunk [1024]
@@ -507,10 +539,17 @@ O_head_shards:
 O_for_oproj:
   4 x O_chunk[S,512]
   |
-  | output projection Fig. 11 + LayerNorm
+  | output projection Fig. 11
+  v
+Hidden:
+  4 hidden chunks [S,1024] on first row
+  |
+  | post-attention LayerNorm Fig.13(c)
   v
 NormHidden:
-  4 hidden chunks [S,1024], broadcast to all rows
+  4 hidden chunks [S,1024] on first row
+  |
+  | column broadcast to all rows, counted in MoE gate/up
   |
   | route to 32 local experts, balanced assumption
   v
@@ -530,6 +569,11 @@ Act:
   v
 Expert output:
   32 waves x Y_e[256,4096]
+  |
+  | MoE output LayerNorm Fig.13(c)
+  v
+Layer output:
+  4 normalized hidden chunks [S,1024] on first row
 ```
 
 ## 与 Llama2 Prefill 图的关键差异

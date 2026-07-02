@@ -17,6 +17,7 @@ from qkv_simulator import (
     format_us,
     run_booksim_stage,
     run_dram,
+    run_embedding_dram,
     sum_latency,
 )
 
@@ -381,6 +382,7 @@ def validate_args(args):
         args.batch,
         args.seq_len,
         args.tp,
+        args.vocab_size,
         args.hidden_size,
         args.num_attention_heads,
         args.num_kv_heads,
@@ -444,9 +446,10 @@ def build_prefill_model(args):
     attn_chunk = local_attn_dim // 4
 
     qkv_input_bytes = s * hidden_chunk * ELEM_BYTES
+    embedding_chunk_bytes = hidden_chunk * ELEM_BYTES
     qkv_weight_bytes = hidden_chunk * qkv_chunk * ELEM_BYTES
-    qkv_left_load_bytes = qkv_input_bytes + qkv_weight_bytes
     qkv_kv_store_bytes = s * 2 * (kv_out_tp // 4) * ELEM_BYTES
+    initial_ln_param_bytes = 2 * hidden_chunk * ELEM_BYTES
 
     even_query_count = ceil_div(s, 2)
     odd_query_count = s // 2
@@ -466,20 +469,48 @@ def build_prefill_model(args):
     gate_up_weight_bytes = 2 * hidden_chunk * intermediate_chunk * ELEM_BYTES
     gate_up_intermediate_bytes = s * intermediate_chunk * ELEM_BYTES
     down_weight_bytes = intermediate_chunk * hidden_chunk * ELEM_BYTES
+    ffn_ln_param_bytes = 2 * hidden_chunk * ELEM_BYTES
     down_output_store_bytes = hidden_chunk_bytes
 
     dram_results = [
-        run_dram("prefill_qkv_input_and_weight", "load", qkv_left_load_bytes, args, args.work_dir),
+        run_embedding_dram(
+            "prefill_token_embedding",
+            s,
+            args.vocab_size,
+            embedding_chunk_bytes,
+            args,
+            args.work_dir,
+        ),
+        run_dram("prefill_initial_ln_param", "load", initial_ln_param_bytes, args, args.work_dir),
+        run_dram("prefill_qkv_weight", "load", qkv_weight_bytes, args, args.work_dir),
         run_dram("prefill_qkv_kv_cache", "store", qkv_kv_store_bytes, args, args.work_dir),
         run_dram("prefill_mha_kv_slice", "load", mha_kv_slice_bytes, args, args.work_dir),
         run_dram("prefill_oproj_weight", "load", oproj_weight_bytes, args, args.work_dir),
         run_dram("prefill_oproj_ln_param", "load", oproj_ln_param_bytes, args, args.work_dir),
         run_dram("prefill_ffn_gate_up_weight", "load", gate_up_weight_bytes, args, args.work_dir),
         run_dram("prefill_ffn_down_weight", "load", down_weight_bytes, args, args.work_dir),
+        run_dram("prefill_ffn_ln_param", "load", ffn_ln_param_bytes, args, args.work_dir),
         run_dram("prefill_ffn_down_output", "store", down_output_store_bytes, args, args.work_dir),
     ]
     dram = {(item.label, item.operation): item for item in dram_results}
 
+    initial_ln_stats = run_booksim_stage(
+        "prefill_initial_layernorm_stats",
+        [4, 8, 12],
+        [0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15],
+        s * 2 * 4,
+        args,
+        args.work_dir,
+    )
+    initial_ln_bcast = run_booksim_stage(
+        "prefill_initial_layernorm_broadcast",
+        [0],
+        "col_bcast({4,0})",
+        s * 2 * 4,
+        args,
+        args.work_dir,
+        batch_size=3,
+    )
     qkv_input_bcast = measure_row_broadcast("prefill_qkv_input_row_broadcast", qkv_input_bytes, args, args.work_dir)
     qkv_col_reduce = measure_column_reduce("prefill_qkv_column_reduce", s * qkv_chunk * ELEM_BYTES, args, args.work_dir)
     mha_q_scatter = measure_q_scatter("prefill_mha_q_scatter", mha_q_bytes_per_pe, args, args.work_dir)
@@ -521,20 +552,51 @@ def build_prefill_model(args):
     )
     down_input_bcast = measure_row_broadcast("prefill_down_input_row_broadcast", gate_up_intermediate_bytes, args, args.work_dir)
     down_reduce = measure_column_reduce("prefill_down_output_reduce", hidden_chunk_bytes, args, args.work_dir)
+    ffn_ln_stats = run_booksim_stage(
+        "prefill_ffn_layernorm_stats",
+        [1, 2, 3],
+        [0, 0, 0, 0] + list(range(4, 16)),
+        s * 2 * 4,
+        args,
+        args.work_dir,
+    )
+    ffn_ln_bcast = run_booksim_stage(
+        "prefill_ffn_layernorm_broadcast",
+        [0],
+        "row_bcast(4)",
+        s * 2 * 4,
+        args,
+        args.work_dir,
+        batch_size=3,
+    )
 
     comm = {
+        "initial_ln": [initial_ln_stats, initial_ln_bcast],
         "qkv": [qkv_input_bcast, qkv_col_reduce],
         "mha": mha_q_scatter + mha_kv_broadcast + [mha_output_gather],
-        "oproj_ln": [mha_output_bcast, oproj_reduce, ln_stats, ln_bcast, ln_col_bcast],
-        "ffn": [gate_reduce, down_input_bcast, down_reduce],
+        "oproj": [mha_output_bcast, oproj_reduce],
+        "oproj_ln": [ln_stats, ln_bcast],
+        "ffn": [ln_col_bcast, gate_reduce, down_input_bcast, down_reduce],
+        "ffn_ln": [ffn_ln_stats, ffn_ln_bcast],
     }
 
     compute_capacity = args.macs_per_pe * args.compute_frequency_ghz * 1e9 * args.compute_utilization
     to_us = lambda ops: ops / compute_capacity * 1e6
 
+    embedding_dram = dram[("prefill_token_embedding", "embedding")]
+    embedding_load_us = format_us(embedding_dram.latency_ns)
+    embedding_conservative_us = embedding_load_us
+    embedding_overlap_us = embedding_load_us
+
+    initial_ln_compute_us = to_us(s * hidden_chunk * args.layernorm_ops_per_element)
+    initial_ln_comm_us = format_us(sum_latency(comm["initial_ln"]))
+    initial_ln_load_us = format_us(dram[("prefill_initial_ln_param", "load")].latency_ns)
+    initial_ln_conservative_us = initial_ln_load_us + initial_ln_comm_us + initial_ln_compute_us
+    initial_ln_overlap_us = max(initial_ln_load_us, initial_ln_comm_us) + initial_ln_compute_us
+
     qkv_compute_us = to_us(s * hidden_chunk * qkv_chunk)
     qkv_comm_us = format_us(sum_latency(comm["qkv"]))
-    qkv_load_us = format_us(dram[("prefill_qkv_input_and_weight", "load")].latency_ns)
+    qkv_load_us = format_us(dram[("prefill_qkv_weight", "load")].latency_ns)
     qkv_store_us = format_us(dram[("prefill_qkv_kv_cache", "store")].latency_ns)
     qkv_conservative_us = qkv_load_us + qkv_comm_us + qkv_compute_us + qkv_store_us
     qkv_overlap_us = max(qkv_load_us, qkv_comm_us, qkv_compute_us, qkv_store_us)
@@ -552,13 +614,17 @@ def build_prefill_model(args):
 
     oproj_compute_us = to_us(s * attn_chunk * hidden_chunk)
     ln_compute_us = to_us(s * hidden_chunk * args.layernorm_ops_per_element)
-    oproj_ln_comm_us = format_us(sum_latency(comm["oproj_ln"]))
-    oproj_load_us = format_us(
-        dram[("prefill_oproj_weight", "load")].latency_ns
-        + dram[("prefill_oproj_ln_param", "load")].latency_ns
-    )
-    oproj_ln_conservative_us = oproj_load_us + oproj_ln_comm_us + oproj_compute_us + ln_compute_us
-    oproj_ln_overlap_us = max(oproj_load_us, oproj_ln_comm_us, oproj_compute_us) + ln_compute_us
+    oproj_comm_us = format_us(sum_latency(comm["oproj"]))
+    oproj_load_us = format_us(dram[("prefill_oproj_weight", "load")].latency_ns)
+    oproj_conservative_us = oproj_load_us + oproj_comm_us + oproj_compute_us
+    oproj_overlap_us = max(oproj_load_us, oproj_comm_us, oproj_compute_us)
+
+    oproj_ln_stats_comm_us = format_us(sum_latency([ln_stats, ln_bcast]))
+    oproj_ln_output_bcast_us = format_us(ln_col_bcast.latency_ns)
+    oproj_ln_comm_us = oproj_ln_stats_comm_us
+    oproj_ln_load_us = format_us(dram[("prefill_oproj_ln_param", "load")].latency_ns)
+    oproj_ln_conservative_us = oproj_ln_load_us + oproj_ln_comm_us + ln_compute_us
+    oproj_ln_overlap_us = max(oproj_ln_load_us, oproj_ln_stats_comm_us) + ln_compute_us
 
     gate_up_compute_us = to_us(2 * s * hidden_chunk * intermediate_chunk)
     swiglu_compute_us = to_us(s * intermediate_chunk * args.swiglu_ops_per_element)
@@ -573,10 +639,38 @@ def build_prefill_model(args):
     ffn_conservative_us = ffn_load_us + ffn_comm_us + ffn_compute_us + ffn_store_us
     ffn_overlap_us = max(ffn_load_us, ffn_comm_us, ffn_compute_us, ffn_store_us)
 
-    mha_oproj_ln_conservative_us = mha_conservative_us + oproj_ln_conservative_us
-    mha_oproj_ln_overlap_us = mha_overlap_us + oproj_ln_overlap_us
+    ffn_ln_compute_us = ln_compute_us
+    ffn_ln_comm_us = format_us(sum_latency(comm["ffn_ln"]))
+    ffn_ln_load_us = format_us(dram[("prefill_ffn_ln_param", "load")].latency_ns)
+    ffn_ln_conservative_us = ffn_ln_load_us + ffn_ln_comm_us + ffn_ln_compute_us
+    ffn_ln_overlap_us = max(ffn_ln_load_us, ffn_ln_comm_us) + ffn_ln_compute_us
+
+    mha_oproj_ln_conservative_us = mha_conservative_us + oproj_conservative_us + oproj_ln_conservative_us
+    mha_oproj_ln_overlap_us = mha_overlap_us + oproj_overlap_us + oproj_ln_overlap_us
 
     rows = [
+        {
+            "stage": "Token embedding",
+            "matrix": f"token_ids[{s}] gather embedding[{args.vocab_size},{args.hidden_size}]",
+            "per_pe": f"first-column PE local shard [{args.vocab_size},{hidden_chunk}], output [{s},{hidden_chunk}]",
+            "compute_us": 0.0,
+            "communication_us": 0.0,
+            "dram_load_us": embedding_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": embedding_conservative_us,
+            "e2e_overlap_us": embedding_overlap_us,
+        },
+        {
+            "stage": "Initial LayerNorm",
+            "matrix": f"hidden[{s},{args.hidden_size}] first-column chunks",
+            "per_pe": f"[{s},{hidden_chunk}] on first-column PE",
+            "compute_us": initial_ln_compute_us,
+            "communication_us": initial_ln_comm_us,
+            "dram_load_us": initial_ln_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": initial_ln_conservative_us,
+            "e2e_overlap_us": initial_ln_overlap_us,
+        },
         {
             "stage": "QKV generation",
             "matrix": f"[{s},{args.hidden_size}]x[{args.hidden_size},{qkv_out_tp}]",
@@ -600,12 +694,23 @@ def build_prefill_model(args):
             "e2e_overlap_us": mha_overlap_us,
         },
         {
-            "stage": "Output projection + LN",
+            "stage": "Output projection",
             "matrix": f"[{s},{local_attn_dim}]x[{local_attn_dim},{args.hidden_size}]",
             "per_pe": f"[{s},{attn_chunk}]x[{attn_chunk},{hidden_chunk}]",
-            "compute_us": oproj_compute_us + ln_compute_us,
-            "communication_us": oproj_ln_comm_us,
+            "compute_us": oproj_compute_us,
+            "communication_us": oproj_comm_us,
             "dram_load_us": oproj_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": oproj_conservative_us,
+            "e2e_overlap_us": oproj_overlap_us,
+        },
+        {
+            "stage": "Post-attention LayerNorm",
+            "matrix": f"hidden[{s},{args.hidden_size}] first-row chunks",
+            "per_pe": f"[{s},{hidden_chunk}] on first-row PE",
+            "compute_us": ln_compute_us,
+            "communication_us": oproj_ln_comm_us,
+            "dram_load_us": oproj_ln_load_us,
             "dram_store_us": 0.0,
             "e2e_conservative_us": oproj_ln_conservative_us,
             "e2e_overlap_us": oproj_ln_overlap_us,
@@ -615,7 +720,8 @@ def build_prefill_model(args):
             "matrix": f"[{s},{args.hidden_size}] -> [{s},{local_intermediate}] -> [{s},{args.hidden_size}]",
             "per_pe": (
                 f"gate/up [{s},{hidden_chunk}]x[{hidden_chunk},{intermediate_chunk}], "
-                f"down [{s},{intermediate_chunk}]x[{intermediate_chunk},{hidden_chunk}]"
+                f"down [{s},{intermediate_chunk}]x[{intermediate_chunk},{hidden_chunk}], "
+                "includes LN output column broadcast"
             ),
             "compute_us": ffn_compute_us,
             "communication_us": ffn_comm_us,
@@ -624,11 +730,23 @@ def build_prefill_model(args):
             "e2e_conservative_us": ffn_conservative_us,
             "e2e_overlap_us": ffn_overlap_us,
         },
+        {
+            "stage": "FFN output LayerNorm",
+            "matrix": f"hidden[{s},{args.hidden_size}] first-row chunks",
+            "per_pe": f"[{s},{hidden_chunk}] on first-row PE",
+            "compute_us": ffn_ln_compute_us,
+            "communication_us": ffn_ln_comm_us,
+            "dram_load_us": ffn_ln_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": ffn_ln_conservative_us,
+            "e2e_overlap_us": ffn_ln_overlap_us,
+        },
     ]
 
     dimensions = {
         "batch": args.batch,
         "seq_len": s,
+        "vocab_size": args.vocab_size,
         "hidden_size": args.hidden_size,
         "intermediate_size": args.intermediate_size,
         "tp": args.tp,
@@ -646,24 +764,63 @@ def build_prefill_model(args):
         "local_intermediate": local_intermediate,
     }
     summary = {
+        "embedding_conservative_us": embedding_conservative_us,
+        "embedding_overlap_us": embedding_overlap_us,
+        "embedding_dram_load_us": embedding_load_us,
+        "embedding_bytes_per_first_column_pe": embedding_dram.bytes,
+        "embedding_requests_per_first_column_pe": embedding_dram.requests,
+        "embedding_row_hits": embedding_dram.row_hits,
+        "embedding_row_misses": embedding_dram.row_misses,
+        "embedding_row_conflicts": embedding_dram.row_conflicts,
+        "initial_ln_conservative_us": initial_ln_conservative_us,
+        "initial_ln_overlap_us": initial_ln_overlap_us,
         "qkv_conservative_us": qkv_conservative_us,
         "qkv_overlap_us": qkv_overlap_us,
         "mha_conservative_us": mha_conservative_us,
         "mha_overlap_us": mha_overlap_us,
+        "oproj_conservative_us": oproj_conservative_us,
+        "oproj_overlap_us": oproj_overlap_us,
         "oproj_ln_conservative_us": oproj_ln_conservative_us,
         "oproj_ln_overlap_us": oproj_ln_overlap_us,
         "mha_oproj_ln_conservative_us": mha_oproj_ln_conservative_us,
         "mha_oproj_ln_overlap_us": mha_oproj_ln_overlap_us,
         "ffn_conservative_us": ffn_conservative_us,
         "ffn_overlap_us": ffn_overlap_us,
-        "e2e_conservative_us": qkv_conservative_us + mha_oproj_ln_conservative_us + ffn_conservative_us,
-        "e2e_overlap_us": qkv_overlap_us + mha_oproj_ln_overlap_us + ffn_overlap_us,
+        "ffn_ln_conservative_us": ffn_ln_conservative_us,
+        "ffn_ln_overlap_us": ffn_ln_overlap_us,
+        "e2e_conservative_us": (
+            embedding_conservative_us
+            + initial_ln_conservative_us
+            + qkv_conservative_us
+            + mha_oproj_ln_conservative_us
+            + ffn_conservative_us
+            + ffn_ln_conservative_us
+        ),
+        "e2e_overlap_us": (
+            embedding_overlap_us
+            + initial_ln_overlap_us
+            + qkv_overlap_us
+            + mha_oproj_ln_overlap_us
+            + ffn_overlap_us
+            + ffn_ln_overlap_us
+        ),
+        "initial_layernorm_compute_us": initial_ln_compute_us,
+        "initial_layernorm_comm_us": initial_ln_comm_us,
+        "initial_layernorm_param_load_us": initial_ln_load_us,
         "qkv_compute_us": qkv_compute_us,
         "mha_compute_us": mha_compute_us,
         "mha_comm_us": mha_comm_us,
         "oproj_compute_us": oproj_compute_us,
+        "oproj_comm_us": oproj_comm_us,
         "layernorm_compute_us": ln_compute_us,
+        "post_attention_layernorm_comm_us": oproj_ln_comm_us,
+        "post_attention_layernorm_stats_comm_us": oproj_ln_stats_comm_us,
+        "post_attention_layernorm_output_bcast_us": oproj_ln_output_bcast_us,
+        "post_attention_layernorm_param_load_us": oproj_ln_load_us,
         "ffn_compute_us": ffn_compute_us,
+        "ffn_layernorm_compute_us": ffn_ln_compute_us,
+        "ffn_layernorm_comm_us": ffn_ln_comm_us,
+        "ffn_layernorm_param_load_us": ffn_ln_load_us,
         "mha_causal_scores_per_head": causal_scores,
         "mha_causal_scores_per_pe_max": max_causal_scores_per_pe,
         "mha_q_scatter_us": format_us(sum_latency(mha_q_scatter)),
@@ -709,11 +866,11 @@ def evaluate_sram(prefill, args):
         dim["seq_len"],
         hidden_chunk,
         qkv_out_chunk,
-        dram[("prefill_qkv_input_and_weight", "load")].bytes,
+        dram[("prefill_qkv_weight", "load")].bytes,
         summary["qkv_compute_us"],
         qkv_load_us,
         limit_bytes,
-        "weight tile resident，token input 双缓冲，Q/K/V output staging",
+        "LN output from first column，weight tile resident/stream，Q/K/V output staging",
         tile_overhead_us=args.tile_control_overhead_us,
         bank_efficiency=args.sram_bank_efficiency,
         keep_full_weight=True,
@@ -730,7 +887,7 @@ def evaluate_sram(prefill, args):
         bank_efficiency=args.sram_bank_efficiency,
     )
 
-    oproj_load_us = find_stage(table, "Output projection + LN")["dram_load_us"]
+    oproj_load_us = find_stage(table, "Output projection")["dram_load_us"]
     oproj_choice = choose_gemm_tile(
         "Output projection",
         dim["seq_len"],
@@ -786,43 +943,82 @@ def evaluate_sram(prefill, args):
         bank_efficiency=args.sram_bank_efficiency,
     )
 
+    embedding_sram_us = summary["embedding_overlap_us"]
+    initial_ln_sram_us = summary["initial_ln_overlap_us"]
     qkv_sram_us = max(
         find_stage(table, "QKV generation")["communication_us"],
         qkv_choice.pipelined_us,
         find_stage(table, "QKV generation")["dram_store_us"],
     )
     mha_sram_us = max(summary["mha_comm_us"], attention_choice.pipelined_us)
-    oproj_ln_sram_us = max(
-        find_stage(table, "Output projection + LN")["communication_us"],
+    oproj_sram_us = max(
+        find_stage(table, "Output projection")["communication_us"],
         oproj_choice.pipelined_us,
-    ) + summary["layernorm_compute_us"]
+    )
+    post_attn_ln_sram_us = summary["oproj_ln_overlap_us"]
+    ffn_input_bcast_us = summary["post_attention_layernorm_output_bcast_us"]
+    gate_up_sram_us = max(ffn_input_bcast_us, gate_choice.pipelined_us)
     ffn_sram_us = max(
         summary["ffn_compute_us"],
         find_stage(table, "FFN gate/up/down")["communication_us"],
-        gate_choice.pipelined_us + swiglu_compute_us + down_choice.pipelined_us,
+        gate_up_sram_us + swiglu_compute_us + down_choice.pipelined_us,
     )
+    ffn_ln_sram_us = summary["ffn_ln_overlap_us"]
 
     timing = {
+        "embedding_conservative_us": summary["embedding_conservative_us"],
+        "initial_ln_conservative_us": summary["initial_ln_conservative_us"],
         "qkv_conservative_us": summary["qkv_conservative_us"],
-        "mha_oproj_ln_conservative_us": summary["mha_oproj_ln_conservative_us"],
+        "mha_conservative_us": summary["mha_conservative_us"],
+        "oproj_conservative_us": summary["oproj_conservative_us"],
+        "post_attn_ln_conservative_us": summary["oproj_ln_conservative_us"],
         "ffn_conservative_us": summary["ffn_conservative_us"],
+        "ffn_ln_conservative_us": summary["ffn_ln_conservative_us"],
         "baseline_conservative_us": summary["e2e_conservative_us"],
+        "embedding_step5_overlap_us": summary["embedding_overlap_us"],
+        "initial_ln_step5_overlap_us": summary["initial_ln_overlap_us"],
         "qkv_step5_overlap_us": summary["qkv_overlap_us"],
-        "mha_oproj_ln_step5_overlap_us": summary["mha_oproj_ln_overlap_us"],
+        "mha_step5_overlap_us": summary["mha_overlap_us"],
+        "oproj_step5_overlap_us": summary["oproj_overlap_us"],
+        "post_attn_ln_step5_overlap_us": summary["oproj_ln_overlap_us"],
         "ffn_step5_overlap_us": summary["ffn_overlap_us"],
+        "ffn_ln_step5_overlap_us": summary["ffn_ln_overlap_us"],
         "step5_overlap_e2e_us": summary["e2e_overlap_us"],
+        "embedding_sram_us": fmt_us(embedding_sram_us),
         "qkv_sram_us": fmt_us(qkv_sram_us),
-        "mha_oproj_ln_sram_us": fmt_us(mha_sram_us + oproj_ln_sram_us),
+        "mha_sram_us": fmt_us(mha_sram_us),
+        "oproj_sram_us": fmt_us(oproj_sram_us),
+        "post_attn_ln_sram_us": fmt_us(post_attn_ln_sram_us),
         "ffn_sram_us": fmt_us(ffn_sram_us),
+        "ffn_ln_sram_us": fmt_us(ffn_ln_sram_us),
     }
     timing["sram_overlap_e2e_us"] = fmt_us(
-        timing["qkv_sram_us"] + timing["mha_oproj_ln_sram_us"] + timing["ffn_sram_us"]
+        embedding_sram_us
+        + initial_ln_sram_us
+        + timing["qkv_sram_us"]
+        + timing["mha_sram_us"]
+        + timing["oproj_sram_us"]
+        + timing["post_attn_ln_sram_us"]
+        + timing["ffn_sram_us"]
+        + timing["ffn_ln_sram_us"]
     )
 
     rows = [
         {
+            "stage": "Token embedding",
+            "overlap": "first-column PEs 从本地 3DDRAM embedding shard 按 token id gather；输出直接作为 Initial LayerNorm 输入",
+            "sram": "按 token tile 暂存 [tile, hidden_chunk]，无需整段 embedding output 常驻",
+            "latency_us": embedding_sram_us,
+        },
+        {
+            "stage": "Initial LayerNorm",
+            "overlap": "first-column hidden chunks 做 stats reduce/broadcast；结果保留在第一列给 QKV row broadcast",
+            "sram": "只需 first-column input/output chunk、stats 和 LN 参数",
+            "latency_us": initial_ln_sram_us,
+        },
+        {
             "stage": "QKV",
-            "overlap": "input token tile load、QKV weight resident/stream、GEMM compute 与 row-broadcast/reduce 尽量流水",
+            "overlap": "LN output row-broadcast、QKV weight resident/stream、GEMM compute 与 column reduce 尽量流水",
             "sram": f"峰值 {mib(qkv_choice.sram_bytes):.3f} MiB/PE，低于有效 {mib(limit_bytes):.3f} MiB",
             "latency_us": timing["qkv_sram_us"],
         },
@@ -833,16 +1029,22 @@ def evaluate_sram(prefill, args):
             "latency_us": mha_sram_us,
         },
         {
-            "stage": "Output Projection + LN",
-            "overlap": "attention output token tile、oproj weight load/resident 与 GEMM overlap；LN 参数可预取",
+            "stage": "Output Projection",
+            "overlap": "attention output token tile、oproj weight load/resident 与 GEMM overlap",
             "sram": f"峰值 {mib(oproj_choice.sram_bytes):.3f} MiB/PE",
-            "latency_us": oproj_ln_sram_us,
+            "latency_us": oproj_sram_us,
+        },
+        {
+            "stage": "Post-attention LayerNorm",
+            "overlap": "first-row stats reduce/broadcast 后本地 LN；normalized hidden column broadcast 归入 FFN Gate/Up",
+            "sram": "只需 first-row output chunk、stats 和 LN 参数",
+            "latency_us": post_attn_ln_sram_us,
         },
         {
             "stage": "FFN Gate/Up",
-            "overlap": "gate/up weight K tile load 藏在 GEMM tile compute 内",
+            "overlap": "LN output column broadcast 与 gate/up weight K tile load、GEMM tile compute overlap",
             "sram": f"峰值 {mib(gate_choice.sram_bytes):.3f} MiB/PE",
-            "latency_us": gate_choice.pipelined_us,
+            "latency_us": gate_up_sram_us,
         },
         {
             "stage": "FFN Down",
@@ -855,6 +1057,12 @@ def evaluate_sram(prefill, args):
             "overlap": "down output store 可藏在片内 reduce/output movement 后台",
             "sram": "输出 staging 已计入 down tile；不需要整段 [S, hidden_chunk] 常驻",
             "latency_us": 0.0,
+        },
+        {
+            "stage": "FFN output LayerNorm",
+            "overlap": "down reduce 后 first-row hidden chunks 做 stats reduce/broadcast 和本地 LN",
+            "sram": "只需 first-row output chunk、stats 和 LN 参数",
+            "latency_us": ffn_ln_sram_us,
         },
     ]
     choices = [qkv_choice, attention_choice, oproj_choice, gate_choice, down_choice]
@@ -900,9 +1108,14 @@ def render_prefill_txt(args, prefill):
         "e2e_overlap_us": "e2e_overlap_us",
     }
     summary_rows = [
+        {"item": "Token embedding", "latency_us": summary["embedding_conservative_us"]},
+        {"item": "Initial LayerNorm conservative", "latency_us": summary["initial_ln_conservative_us"]},
         {"item": "QKV conservative", "latency_us": summary["qkv_conservative_us"]},
-        {"item": "MHA + OProj + LN conservative", "latency_us": summary["mha_oproj_ln_conservative_us"]},
+        {"item": "MHA conservative", "latency_us": summary["mha_conservative_us"]},
+        {"item": "Output Projection conservative", "latency_us": summary["oproj_conservative_us"]},
+        {"item": "Post-attention LayerNorm conservative", "latency_us": summary["oproj_ln_conservative_us"]},
         {"item": "FFN conservative", "latency_us": summary["ffn_conservative_us"]},
+        {"item": "FFN output LayerNorm conservative", "latency_us": summary["ffn_ln_conservative_us"]},
         {"item": "E2E conservative", "latency_us": summary["e2e_conservative_us"]},
         {"item": "E2E overlap lower bound", "latency_us": summary["e2e_overlap_us"]},
     ]
@@ -910,6 +1123,7 @@ def render_prefill_txt(args, prefill):
         {"name": "model", "value": prefill["model_name"]},
         {"name": "batch", "value": dim["batch"]},
         {"name": "seq_len", "value": dim["seq_len"]},
+        {"name": "vocab_size", "value": dim["vocab_size"]},
         {"name": "hidden_size", "value": dim["hidden_size"]},
         {"name": "intermediate_size", "value": dim["intermediate_size"]},
         {"name": "tp", "value": dim["tp"]},
@@ -938,7 +1152,11 @@ def render_prefill_txt(args, prefill):
             "- Times are in microseconds.",
             "- BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.",
             "- Conservative E2E serializes DRAM, NoC, compute, and store within each stage.",
-            "- Overlap lower bound uses max(load, communication, compute, store) per stage; dependent LN compute remains after output projection.",
+            "- Token embedding uses a deterministic synthetic random token-id trace over each first-column PE's compact local embedding shard.",
+            "- Initial LayerNorm leaves normalized hidden chunks on the first column, so QKV reuses them instead of reloading input activations from DRAM.",
+            "- Post-attention LayerNorm includes stats exchange and local norm/gamma/beta; the normalized hidden column broadcast is counted in FFN gate/up.",
+            "- FFN output LayerNorm is modeled after down output column reduce with first-row chunks; no extra hidden output broadcast is included.",
+            "- Overlap lower bound uses max(load, communication, compute, store) per stage; dependent LN compute remains after LayerNorm stats exchange.",
             "",
         ]
     )
@@ -964,24 +1182,39 @@ def render_sram_txt(prefill, sram):
     ]
     timing_rows = [
         {
-            "metric": "Step5 conservative",
+            "metric": "Conservative",
+            "embedding_us": timing["embedding_conservative_us"],
+            "initial_ln_us": timing["initial_ln_conservative_us"],
             "qkv_us": timing["qkv_conservative_us"],
-            "mha_oproj_ln_us": timing["mha_oproj_ln_conservative_us"],
+            "mha_us": timing["mha_conservative_us"],
+            "oproj_us": timing["oproj_conservative_us"],
+            "post_attn_ln_us": timing["post_attn_ln_conservative_us"],
             "ffn_us": timing["ffn_conservative_us"],
+            "ffn_ln_us": timing["ffn_ln_conservative_us"],
             "e2e_us": timing["baseline_conservative_us"],
         },
         {
-            "metric": "Step5 overlap lower bound",
+            "metric": "Overlap lower bound",
+            "embedding_us": timing["embedding_step5_overlap_us"],
+            "initial_ln_us": timing["initial_ln_step5_overlap_us"],
             "qkv_us": timing["qkv_step5_overlap_us"],
-            "mha_oproj_ln_us": timing["mha_oproj_ln_step5_overlap_us"],
+            "mha_us": timing["mha_step5_overlap_us"],
+            "oproj_us": timing["oproj_step5_overlap_us"],
+            "post_attn_ln_us": timing["post_attn_ln_step5_overlap_us"],
             "ffn_us": timing["ffn_step5_overlap_us"],
+            "ffn_ln_us": timing["ffn_ln_step5_overlap_us"],
             "e2e_us": timing["step5_overlap_e2e_us"],
         },
         {
             "metric": f'{sram["sram_limit_mib_per_pe"]:g} MiB SRAM tile pipeline',
+            "embedding_us": timing["embedding_sram_us"],
+            "initial_ln_us": timing["initial_ln_step5_overlap_us"],
             "qkv_us": timing["qkv_sram_us"],
-            "mha_oproj_ln_us": timing["mha_oproj_ln_sram_us"],
+            "mha_us": timing["mha_sram_us"],
+            "oproj_us": timing["oproj_sram_us"],
+            "post_attn_ln_us": timing["post_attn_ln_sram_us"],
             "ffn_us": timing["ffn_sram_us"],
+            "ffn_ln_us": timing["ffn_ln_sram_us"],
             "e2e_us": timing["sram_overlap_e2e_us"],
         },
     ]
@@ -1033,14 +1266,39 @@ def render_sram_txt(prefill, sram):
             "End-to-End Latency",
             render_table(
                 timing_rows,
-                ["metric", "qkv_us", "mha_oproj_ln_us", "ffn_us", "e2e_us"],
-                right_align=["qkv_us", "mha_oproj_ln_us", "ffn_us", "e2e_us"],
+                [
+                    "metric",
+                    "embedding_us",
+                    "initial_ln_us",
+                    "qkv_us",
+                    "mha_us",
+                    "oproj_us",
+                    "post_attn_ln_us",
+                    "ffn_us",
+                    "ffn_ln_us",
+                    "e2e_us",
+                ],
+                right_align=[
+                    "embedding_us",
+                    "initial_ln_us",
+                    "qkv_us",
+                    "mha_us",
+                    "oproj_us",
+                    "post_attn_ln_us",
+                    "ffn_us",
+                    "ffn_ln_us",
+                    "e2e_us",
+                ],
             ),
             "",
             "Modeling Notes",
             "- BF16 activation/weight and FP32 accumulator are used for SRAM estimates.",
             "- Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.",
             "- Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.",
+            "- Token embedding uses one random-gather Ramulator trace per first-column PE; four first-column PE shards run in parallel.",
+            "- Initial LayerNorm output is kept on the first column and feeds QKV row broadcast directly.",
+            "- Post-attention LayerNorm is split from output projection; FFN input column broadcast is counted in FFN Gate/Up.",
+            "- FFN output LayerNorm is modeled on the first-row FFN output chunks without an additional hidden broadcast.",
             "- GEMM stages stream token/weight tiles instead of keeping the full activation in SRAM.",
             "- MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.",
             "",
@@ -1054,6 +1312,8 @@ def parse_args():
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=4096)
     parser.add_argument("--tp", type=int, default=8)
+    parser.add_argument("--vocab-size", type=int, default=None)
+    parser.add_argument("--embedding-seed", type=int, default=1)
     parser.add_argument("--hidden-size", type=int, default=None)
     parser.add_argument("--num-attention-heads", type=int, default=None)
     parser.add_argument("--num-kv-heads", type=int, default=None)
@@ -1148,9 +1408,14 @@ def main():
     summary = prefill["summary"]
     print("Llama prefill simulation complete")
     print(f"  seq_len                  : {args.seq_len}")
+    print(f"  Token embedding          : {summary['embedding_conservative_us']:.6f} us")
+    print(f"  Initial LN conservative  : {summary['initial_ln_conservative_us']:.6f} us")
     print(f"  QKV conservative         : {summary['qkv_conservative_us']:.6f} us")
-    print(f"  MHA+OProj+LN conservative: {summary['mha_oproj_ln_conservative_us']:.6f} us")
+    print(f"  MHA conservative         : {summary['mha_conservative_us']:.6f} us")
+    print(f"  OProj conservative       : {summary['oproj_conservative_us']:.6f} us")
+    print(f"  Post-attn LN conservative: {summary['oproj_ln_conservative_us']:.6f} us")
     print(f"  FFN conservative         : {summary['ffn_conservative_us']:.6f} us")
+    print(f"  FFN output LN conservative: {summary['ffn_ln_conservative_us']:.6f} us")
     print(f"  E2E conservative         : {summary['e2e_conservative_us']:.6f} us")
     print(f"  E2E overlap lower bound  : {summary['e2e_overlap_us']:.6f} us")
     print(f"  output                   : {prefill_txt}")
