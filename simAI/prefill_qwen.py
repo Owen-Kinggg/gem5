@@ -232,6 +232,42 @@ def mib(value):
     return value / (1024 * 1024)
 
 
+def hardware_config_rows(args):
+    num_vcs = 8
+    router_input_ports = 5
+    flit_bytes = args.flit_width_bits / 8
+    vc_buffer_kib = args.vc_buffer_size * flit_bytes / 1024
+    router_buffer_kib = router_input_ports * num_vcs * vc_buffer_kib
+    array_router_buffer_mib = 16 * router_buffer_kib / 1024
+    noc_bandwidth_gbs = args.flit_width_bits * args.noc_frequency_ghz / 8
+    if args.sram_mib is None:
+        sram = "not constrained in this run"
+    else:
+        physical_bytes = int(args.sram_mib * 1024 * 1024)
+        usable_bytes = int(physical_bytes * args.sram_usable_ratio) - int(args.sram_reserve_kib * 1024)
+        sram = f"{args.sram_mib:g} MiB/PE physical; {mib(usable_bytes):.3f} MiB/PE usable"
+    return [
+        {"name": "pe_array", "value": "4 x 4"},
+        {"name": "macs_per_pe", "value": args.macs_per_pe},
+        {"name": "sram_capacity", "value": sram},
+        {
+            "name": "3ddram_per_pe",
+            "value": "8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz",
+        },
+        {"name": "3ddram_timing", "value": "tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns"},
+        {"name": "noc_unidirectional_bandwidth", "value": f"{noc_bandwidth_gbs:.3f} GB/s"},
+        {
+            "name": "noc_router_buffer",
+            "value": (
+                f"{router_buffer_kib:.3f} KiB/router "
+                f"({router_input_ports} input ports x {num_vcs} VCs x "
+                f"{args.vc_buffer_size} flits x {int(flit_bytes)} B)"
+            ),
+        },
+        {"name": "noc_total_router_buffer", "value": f"{array_router_buffer_mib:.3f} MiB across 16 routers"},
+    ]
+
+
 def fmt_us(value):
     return round(value, 6)
 
@@ -463,6 +499,8 @@ def validate_args(args):
         raise ValueError("moe_intermediate_size must divide evenly across TP")
     if args.hidden_size % 4:
         raise ValueError("hidden_size must divide evenly across the 4 PE rows")
+    if args.vocab_size % args.tp:
+        raise ValueError("vocab_size must divide evenly across TP")
     q_out_tp = args.num_attention_heads * args.head_dim // args.tp
     kv_out_tp = args.num_kv_heads * args.head_dim // args.tp
     qkv_out_tp = q_out_tp + 2 * kv_out_tp
@@ -470,6 +508,9 @@ def validate_args(args):
         raise ValueError("TP-local QKV output width must divide evenly across 4 PE columns")
     if q_out_tp % 4:
         raise ValueError("TP-local attention output width must divide evenly across 4 PE columns")
+    lm_vocab_tp = args.vocab_size // args.tp
+    if lm_vocab_tp % 4:
+        raise ValueError("TP-local LM head vocab width must divide evenly across 4 PE rows")
     local_moe_intermediate = args.moe_intermediate_size // args.tp
     if local_moe_intermediate % 4:
         raise ValueError("TP-local MoE intermediate must divide evenly across 4 PE rows")
@@ -592,6 +633,8 @@ def build_qwen3_prefill(args):
     attn_chunk = local_attn_dim // 4
     local_moe_intermediate = args.moe_intermediate_size // args.tp
     expert_intermediate_chunk = local_moe_intermediate // 4
+    lm_vocab_tp = args.vocab_size // args.tp
+    lm_vocab_chunk = lm_vocab_tp // 4
 
     dims = {
         "global_batch": args.batch,
@@ -615,6 +658,8 @@ def build_qwen3_prefill(args):
         "tokens_per_expert": tokens_per_expert,
         "moe_intermediate_size": args.moe_intermediate_size,
         "local_moe_intermediate": local_moe_intermediate,
+        "lm_vocab_tp": lm_vocab_tp,
+        "lm_vocab_chunk": lm_vocab_chunk,
         "hidden_chunk": hidden_chunk,
         "qkv_chunk": qkv_chunk,
         "attn_chunk": attn_chunk,
@@ -633,6 +678,9 @@ def build_qwen3_prefill(args):
     oproj_ln_param_bytes = 2 * hidden_chunk * ELEM_BYTES
     moe_ln_param_bytes = 2 * hidden_chunk * ELEM_BYTES
     hidden_chunk_bytes = s * hidden_chunk * ELEM_BYTES
+    lm_head_weight_bytes = hidden_chunk * lm_vocab_chunk * ELEM_BYTES
+    lm_head_input_bytes = hidden_chunk_bytes
+    lm_head_output_bytes = s * lm_vocab_chunk * ELEM_BYTES
 
     dram_results = [
         run_embedding_dram(
@@ -650,6 +698,7 @@ def build_qwen3_prefill(args):
         run_dram("qwen3_oproj_weight", "load", oproj_weight_bytes, args, args.work_dir),
         run_dram("qwen3_oproj_ln_param", "load", oproj_ln_param_bytes, args, args.work_dir),
         run_dram("qwen3_moe_ln_param", "load", moe_ln_param_bytes, args, args.work_dir),
+        run_dram("qwen3_lm_head_weight", "load", lm_head_weight_bytes, args, args.work_dir),
     ]
     dram = {(item.label, item.operation): item for item in dram_results}
 
@@ -718,6 +767,20 @@ def build_qwen3_prefill(args):
         args.work_dir,
         batch_size=3,
     )
+    lm_head_input_bcast = measure_column_broadcast(
+        "qwen3_lm_head_input_column_broadcast",
+        lm_head_input_bytes,
+        args,
+        args.work_dir,
+    )
+    lm_head_row_reduce = run_booksim_stage(
+        "qwen3_lm_head_horizontal_reduce",
+        [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15],
+        [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12],
+        lm_head_output_bytes,
+        args,
+        args.work_dir,
+    )
 
     comm = {
         "initial_ln": [initial_ln_stats, initial_ln_bcast],
@@ -727,6 +790,7 @@ def build_qwen3_prefill(args):
         "oproj_ln": [ln_stats, ln_bcast],
         "moe_input": [ln_col_bcast],
         "moe_ln": [moe_ln_stats, moe_ln_bcast],
+        "lm_head": [lm_head_input_bcast, lm_head_row_reduce],
     }
 
     compute_capacity = args.macs_per_pe * args.compute_frequency_ghz * 1e9 * args.compute_utilization
@@ -786,6 +850,12 @@ def build_qwen3_prefill(args):
     moe_ln_load_us = format_us(dram[("qwen3_moe_ln_param", "load")].latency_ns)
     moe_ln_conservative_us = moe_ln_load_us + moe_ln_comm_us + moe_ln_compute_us
     moe_ln_overlap_us = max(moe_ln_load_us, moe_ln_comm_us) + moe_ln_compute_us
+
+    lm_head_compute_us = to_us(s * hidden_chunk * lm_vocab_chunk)
+    lm_head_comm_us = format_us(sum_latency(comm["lm_head"]))
+    lm_head_load_us = format_us(dram[("qwen3_lm_head_weight", "load")].latency_ns)
+    lm_head_conservative_us = lm_head_load_us + lm_head_comm_us + lm_head_compute_us
+    lm_head_overlap_us = max(lm_head_load_us, lm_head_comm_us, lm_head_compute_us)
 
     rows = [
         {
@@ -884,6 +954,17 @@ def build_qwen3_prefill(args):
             "e2e_conservative_us": moe_ln_conservative_us,
             "e2e_overlap_us": moe_ln_overlap_us,
         },
+        {
+            "stage": "LM head",
+            "matrix": f"[{s},{args.hidden_size}]x[{args.hidden_size},{lm_vocab_tp}]",
+            "per_pe": f"[{s},{hidden_chunk}]x[{hidden_chunk},{lm_vocab_chunk}]",
+            "compute_us": lm_head_compute_us,
+            "communication_us": lm_head_comm_us,
+            "dram_load_us": lm_head_load_us,
+            "dram_store_us": 0.0,
+            "e2e_conservative_us": lm_head_conservative_us,
+            "e2e_overlap_us": lm_head_overlap_us,
+        },
     ]
 
     summary = {
@@ -911,6 +992,8 @@ def build_qwen3_prefill(args):
         "moe_serial_overlap_us": moe_overlap_us,
         "moe_ln_conservative_us": moe_ln_conservative_us,
         "moe_ln_overlap_us": moe_ln_overlap_us,
+        "lm_head_conservative_us": lm_head_conservative_us,
+        "lm_head_overlap_us": lm_head_overlap_us,
         "e2e_serial_conservative_us": (
             embedding_conservative_us
             + initial_ln_conservative_us
@@ -920,6 +1003,7 @@ def build_qwen3_prefill(args):
             + oproj_ln_conservative_us
             + moe_conservative_us
             + moe_ln_conservative_us
+            + lm_head_conservative_us
         ),
         "e2e_serial_overlap_us": (
             embedding_overlap_us
@@ -930,6 +1014,7 @@ def build_qwen3_prefill(args):
             + oproj_ln_overlap_us
             + moe_overlap_us
             + moe_ln_overlap_us
+            + lm_head_overlap_us
         ),
         "initial_layernorm_compute_us": initial_ln_compute_us,
         "initial_layernorm_comm_us": initial_ln_comm_us,
@@ -948,6 +1033,9 @@ def build_qwen3_prefill(args):
         "moe_layernorm_compute_us": moe_ln_compute_us,
         "moe_layernorm_comm_us": moe_ln_comm_us,
         "moe_layernorm_param_load_us": moe_ln_load_us,
+        "lm_head_compute_us": lm_head_compute_us,
+        "lm_head_comm_us": lm_head_comm_us,
+        "lm_head_weight_load_us": lm_head_load_us,
         "mha_causal_scores_per_head": causal_scores,
         "mha_q_scatter_us": format_us(sum_latency(mha_q_scatter)),
         "mha_kv_row_allgather_us": format_us(mha_kv_broadcast[0].latency_ns),
@@ -980,6 +1068,7 @@ def evaluate_sram(prefill, args):
     dram = {(item.label, item.operation): item for item in prefill["dram"]}
     serial_moe = prefill["moe_serial"]
     moe_dram = {(item.label, item.operation): item for item in serial_moe["dram"]}
+    lm_vocab_chunk = dim["lm_vocab_chunk"]
 
     qkv_choice = choose_gemm_tile(
         "QKV fused projection",
@@ -1050,10 +1139,25 @@ def evaluate_sram(prefill, args):
         tile_overhead_us=args.tile_control_overhead_us,
         bank_efficiency=args.sram_bank_efficiency,
     )
+    lm_head_choice = choose_gemm_tile(
+        "LM head",
+        dim["seq_len"],
+        dim["hidden_chunk"],
+        lm_vocab_chunk,
+        dram[("qwen3_lm_head_weight", "load")].bytes,
+        summary["lm_head_compute_us"],
+        find_stage(table, "LM head")["dram_load_us"],
+        limit_bytes,
+        "final norm first-row chunks column-broadcast like FFN gate/up; TP-local vocab weight tile resident/stream",
+        tile_overhead_us=args.tile_control_overhead_us,
+        bank_efficiency=args.sram_bank_efficiency,
+        keep_full_weight=True,
+    )
 
     qkv_row = find_stage(table, "QKV generation")
     mha_row = find_stage(table, "MHA causal attention")
     oproj_row = find_stage(table, "Output projection")
+    lm_head_row = find_stage(table, "LM head")
     embedding_sram_us = summary["embedding_overlap_us"]
     initial_ln_sram_us = summary["initial_ln_overlap_us"]
     qkv_sram_us = max(qkv_row["communication_us"], qkv_choice.pipelined_us) + qkv_row["dram_store_us"]
@@ -1074,6 +1178,7 @@ def evaluate_sram(prefill, args):
     moe_first_expert_sram_us = moe_per_expert_sram_us + max(0.0, gate_up_first_sram_us - gate_choice.pipelined_us)
     moe_sram_us = moe_first_expert_sram_us + (serial_moe["waves"] - 1) * moe_per_expert_sram_us
     moe_ln_sram_us = summary["moe_ln_overlap_us"]
+    lm_head_sram_us = max(lm_head_row["communication_us"], lm_head_choice.pipelined_us)
 
     timing = {
         "embedding_conservative_us": summary["embedding_conservative_us"],
@@ -1084,6 +1189,7 @@ def evaluate_sram(prefill, args):
         "post_attn_ln_conservative_us": summary["oproj_ln_conservative_us"],
         "moe_conservative_us": summary["moe_serial_conservative_us"],
         "moe_ln_conservative_us": summary["moe_ln_conservative_us"],
+        "lm_head_conservative_us": summary["lm_head_conservative_us"],
         "baseline_conservative_us": summary["e2e_serial_conservative_us"],
         "embedding_step7_overlap_us": summary["embedding_overlap_us"],
         "initial_ln_step7_overlap_us": summary["initial_ln_overlap_us"],
@@ -1093,6 +1199,7 @@ def evaluate_sram(prefill, args):
         "post_attn_ln_step7_overlap_us": summary["oproj_ln_overlap_us"],
         "moe_step7_overlap_us": summary["moe_serial_overlap_us"],
         "moe_ln_step7_overlap_us": summary["moe_ln_overlap_us"],
+        "lm_head_step7_overlap_us": summary["lm_head_overlap_us"],
         "step7_overlap_e2e_us": summary["e2e_serial_overlap_us"],
         "embedding_sram_us": fmt_us(embedding_sram_us),
         "initial_ln_sram_us": fmt_us(initial_ln_sram_us),
@@ -1102,6 +1209,7 @@ def evaluate_sram(prefill, args):
         "post_attn_ln_sram_us": fmt_us(post_attn_ln_sram_us),
         "moe_sram_us": fmt_us(moe_sram_us),
         "moe_ln_sram_us": fmt_us(moe_ln_sram_us),
+        "lm_head_sram_us": fmt_us(lm_head_sram_us),
         "moe_per_expert_sram_us": fmt_us(moe_per_expert_sram_us),
         "moe_first_expert_sram_us": fmt_us(moe_first_expert_sram_us),
         "moe_down_compute_tail_us": fmt_us(down_compute_tail_us),
@@ -1115,6 +1223,7 @@ def evaluate_sram(prefill, args):
         + timing["post_attn_ln_sram_us"]
         + timing["moe_sram_us"]
         + timing["moe_ln_sram_us"]
+        + timing["lm_head_sram_us"]
     )
 
     rows = [
@@ -1178,8 +1287,14 @@ def evaluate_sram(prefill, args):
             "sram": "只需 first-row output chunk、stats 和 LN 参数",
             "latency_us": moe_ln_sram_us,
         },
+        {
+            "stage": "LM Head",
+            "overlap": "final norm first-row chunks 按 FFN gate/up 方式 column broadcast；LM head vocab weight load/resident、GEMM 与 horizontal reduce overlap",
+            "sram": f"峰值 {mib(lm_head_choice.sram_bytes):.3f} MiB/PE",
+            "latency_us": lm_head_sram_us,
+        },
     ]
-    choices = [qkv_choice, attention_choice, oproj_choice, gate_choice, down_choice]
+    choices = [qkv_choice, attention_choice, oproj_choice, gate_choice, down_choice, lm_head_choice]
     return {
         "sram_limit_bytes_per_pe": physical_limit_bytes,
         "sram_effective_bytes_per_pe": limit_bytes,
@@ -1235,6 +1350,7 @@ def render_prefill_txt(args, result):
             "post_attn_ln_us": summary["oproj_ln_conservative_us"],
             "moe_us": summary["moe_serial_conservative_us"],
             "moe_ln_us": summary["moe_ln_conservative_us"],
+            "lm_head_us": summary["lm_head_conservative_us"],
             "e2e_us": summary["e2e_serial_conservative_us"],
         },
         {
@@ -1247,6 +1363,7 @@ def render_prefill_txt(args, result):
             "post_attn_ln_us": summary["oproj_ln_overlap_us"],
             "moe_us": summary["moe_serial_overlap_us"],
             "moe_ln_us": summary["moe_ln_overlap_us"],
+            "lm_head_us": summary["lm_head_overlap_us"],
             "e2e_us": summary["e2e_serial_overlap_us"],
         },
     ]
@@ -1256,6 +1373,7 @@ def render_prefill_txt(args, result):
         {"name": "global_batch", "value": dim["global_batch"]},
         {"name": "seq_len", "value": dim["seq_len"]},
         {"name": "vocab_size", "value": dim["vocab_size"]},
+        {"name": "lm_vocab_tp / chunk", "value": f'{dim["lm_vocab_tp"]} / {dim["lm_vocab_chunk"]}'},
         {"name": "tp / ep", "value": f'{dim["tp"]} / {dim["ep"]}'},
         {"name": "hidden_size", "value": dim["hidden_size"]},
         {"name": "q_heads / kv_heads", "value": f'{dim["q_heads"]} / {dim["kv_heads"]}'},
@@ -1286,6 +1404,9 @@ def render_prefill_txt(args, result):
             "",
             "Dimensions",
             render_table(dim_rows, ["name", "value"], right_align=["value"]),
+            "",
+            "Hardware Config",
+            render_table(hardware_config_rows(args), ["name", "value"], right_align=["value"]),
             "",
             "Latency Table",
             render_table(result["table"], table_columns),
@@ -1319,6 +1440,7 @@ def render_prefill_txt(args, result):
                     "post_attn_ln_us",
                     "moe_us",
                     "moe_ln_us",
+                    "lm_head_us",
                     "e2e_us",
                 ],
             ),
@@ -1332,6 +1454,7 @@ def render_prefill_txt(args, result):
             "- Initial LayerNorm leaves normalized hidden chunks on the first column, so QKV reuses them instead of reloading input activations from DRAM.",
             "- Post-attention LayerNorm includes stats exchange and local norm/gamma/beta; the normalized hidden column broadcast is counted in MoE gate/up.",
             "- MoE output LayerNorm is modeled after MoE down/recombine with first-row chunks; no extra hidden output broadcast is included.",
+            "- LM head reuses the FFN gate/up-style mapping: final normalized first-row hidden chunks column-broadcast to PE rows, and TP-local vocab shards are reduced horizontally.",
             "- MoE Serial Experts table reports only repeated expert body work; the one-time LN output column broadcast is added in the main MoE stage.",
             "- MoE gate means expert gate_proj, not router logits; router softmax/topk is not modeled.",
             "- Cross-device TP all-reduce and EP all-to-all are not modeled.",
@@ -1340,7 +1463,7 @@ def render_prefill_txt(args, result):
     )
 
 
-def render_sram_txt(prefill, sram):
+def render_sram_txt(args, prefill, sram):
     choices = sram["tile_choices"]
     timing = sram["timing"]
     peak = max(choices, key=lambda choice: choice.sram_bytes)
@@ -1369,6 +1492,7 @@ def render_sram_txt(prefill, sram):
             "post_attn_ln_us": timing["post_attn_ln_conservative_us"],
             "moe_us": timing["moe_conservative_us"],
             "moe_ln_us": timing["moe_ln_conservative_us"],
+            "lm_head_us": timing["lm_head_conservative_us"],
             "e2e_us": timing["baseline_conservative_us"],
         },
         {
@@ -1381,6 +1505,7 @@ def render_sram_txt(prefill, sram):
             "post_attn_ln_us": timing["post_attn_ln_step7_overlap_us"],
             "moe_us": timing["moe_step7_overlap_us"],
             "moe_ln_us": timing["moe_ln_step7_overlap_us"],
+            "lm_head_us": timing["lm_head_step7_overlap_us"],
             "e2e_us": timing["step7_overlap_e2e_us"],
         },
         {
@@ -1393,6 +1518,7 @@ def render_sram_txt(prefill, sram):
             "post_attn_ln_us": timing["post_attn_ln_sram_us"],
             "moe_us": timing["moe_sram_us"],
             "moe_ln_us": timing["moe_ln_sram_us"],
+            "lm_head_us": timing["lm_head_sram_us"],
             "e2e_us": timing["sram_overlap_e2e_us"],
         },
     ]
@@ -1411,6 +1537,9 @@ def render_sram_txt(prefill, sram):
             f'EP-local experts  : {dim["ep_local_experts"]}',
             f'Tokens per expert : {dim["tokens_per_expert"]}',
             f'SRAM overlap E2E  : {timing["sram_overlap_e2e_us"]:.6f} us',
+            "",
+            "Hardware Config",
+            render_table(hardware_config_rows(args), ["name", "value"], right_align=["value"]),
             "",
             "Tile Choices",
             render_table(
@@ -1456,6 +1585,7 @@ def render_sram_txt(prefill, sram):
                     "post_attn_ln_us",
                     "moe_us",
                     "moe_ln_us",
+                    "lm_head_us",
                     "e2e_us",
                 ],
                 right_align=[
@@ -1467,6 +1597,7 @@ def render_sram_txt(prefill, sram):
                     "post_attn_ln_us",
                     "moe_us",
                     "moe_ln_us",
+                    "lm_head_us",
                     "e2e_us",
                 ],
             ),
@@ -1479,6 +1610,7 @@ def render_sram_txt(prefill, sram):
             "- Initial LayerNorm output is kept on the first column and feeds QKV row broadcast directly.",
             "- Post-attention LayerNorm is split from output projection; MoE input column broadcast is counted in MoE Gate/Up.",
             "- MoE output LayerNorm is modeled on first-row output chunks without an additional hidden broadcast.",
+            "- LM head reuses the FFN gate/up-style column-broadcast plus horizontal-reduce mapping over TP-local vocab shards.",
             "- MoE per expert total excludes the one-time LN output column broadcast; MoE SRAM total includes it in the first expert's Gate/Up stage.",
             "- GEMM stages stream token/weight tiles instead of keeping full activations in SRAM.",
             "- MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.",
@@ -1578,7 +1710,7 @@ def main():
     if args.sram_mib is not None:
         sram = evaluate_sram(result, args)
         sram_txt = args.output_dir / "qwen3_prefill_sram_overlap.txt"
-        sram_txt.write_text(render_sram_txt(result, sram), encoding="utf-8")
+        sram_txt.write_text(render_sram_txt(args, result, sram), encoding="utf-8")
 
     summary = result["summary"]
     print("Qwen3 prefill + MoE simulation complete")
@@ -1588,6 +1720,7 @@ def main():
     print(f"  Token embedding           : {summary['embedding_conservative_us']:.6f} us")
     print(f"  MoE serial conservative   : {summary['moe_serial_conservative_us']:.6f} us")
     print(f"  MoE serial overlap        : {summary['moe_serial_overlap_us']:.6f} us")
+    print(f"  LM head conservative      : {summary['lm_head_conservative_us']:.6f} us")
     print(f"  E2E serial conservative   : {summary['e2e_serial_conservative_us']:.6f} us")
     print(f"  E2E serial overlap        : {summary['e2e_serial_overlap_us']:.6f} us")
     print(f"  output                    : {prefill_txt}")

@@ -61,4 +61,4 @@ python run_react_swebench.py ... --llm-call-trace outputs/llm_call_trace.jsonl
 
 有4*4的PE，其中每个PE有16384个MAC。每个PE上面：8 channels, 16 banks/channel Column I/O 256b, row size 2KB Core frequency 500 MHz。Timing ：tRCD = 14ns, tRP = 14ns parameters tCCD = 2ns, tF AW = 30ns。
 
-NOC单向带宽128GB/s, 80KB Buffer/router, 共计1.25MB Buffer/router。
+NOC单向带宽128GB/s；每个router有80KB input VC buffer，4x4阵列全体router共计1.25MB buffer。
