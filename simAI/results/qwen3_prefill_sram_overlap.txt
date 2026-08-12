@@ -1,4 +1,4 @@
-Qwen3 Prefill SRAM Overlap Search
+Qwen3 Prefill SRAM Overlap Search (legacy mapping)
 ==================================
 
 Physical SRAM/PE  : 2.5 MiB (2621440 bytes)
@@ -9,7 +9,7 @@ Peak selected SRAM: 2.062 MiB/PE (MHA causal attention)
 Seq length        : 4096
 EP-local experts  : 32
 Tokens per expert : 256
-SRAM overlap E2E  : 6073.948241 us
+SRAM overlap E2E  : 6604.345969 us
 
 Hardware Config
 +------------------------------+-----------------------------------------------------------------------+
@@ -26,16 +26,16 @@ Hardware Config
 +------------------------------+-----------------------------------------------------------------------+
 
 Tile Choices
-+------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+-----------------------------------------------------------------------------------------------------------+
-| stage                  | tile         | tiles | sram_mib | streamed_mib | compute_us  | dram_load_us | pipelined_us | note                                                                                                      |
-+========================+==============+=======+==========+==============+=============+==============+==============+===========================================================================================================+
-| QKV fused projection   | M=256, K=512 |    32 | 1.906250 |     1.125000 |  184.320000 |     0.988000 |   190.531494 | LN output from first column，weight tile resident/stream，Q/K/V output staging                            |
-| MHA causal attention   | M=256, K=768 |    96 | 2.062500 |     2.000000 |  167.080781 |     0.458000 |   173.692999 | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM                                                 |
-| Output projection      | M=128, K=512 |    32 | 2.000000 |     1.000000 |  163.840000 |     0.854000 |   169.413904 | output projection weight resident，attention output 按 token tile 流入                                    |
-| MoE gate/up projection | M=256, K=256 |     4 | 0.718750 |     0.375000 |    3.840000 |     0.394000 |     4.117263 | gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged                              |
-| MoE down projection    | M=128, K=96  |     2 | 1.171875 |     0.187500 |    1.920000 |     0.228000 |     2.328145 | down expert weight 按 K tile 双缓冲，输出 tile staged                                                     |
-| LM head                | M=16, K=64   |  4096 | 2.032471 |    18.546875 | 3038.720000 |    15.288000 |  4124.527449 | final norm first-row chunks column-broadcast like FFN gate/up; TP-local vocab weight tile resident/stream |
-+------------------------+--------------+-------+----------+--------------+-------------+--------------+--------------+-----------------------------------------------------------------------------------------------------------+
++------------------------+--------------+-------+----------+---------------+-------------+--------------------------+-------------+----------------------+---------------+------------------+------------------+-----------------+------------------+---------------+---------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------+
+| stage                  | tile         | tiles | sram_mib | dram_read_mib | read_passes | reuse                    | compute_us  | weight_or_kv_load_us | input_load_us | tile_pipeline_us | communication_us | output_store_us | stage_overlap_us | bottleneck    | communication_detail                                                                  | note                                                                                                      |
++========================+==============+=======+==========+===============+=============+==========================+=============+======================+===============+==================+==================+=================+==================+===============+=======================================================================================+===========================================================================================================+
+| QKV fused projection   | M=384, K=256 |    44 | 1.921875 |     12.375000 |          11 | weight reload per M tile |  184.320000 |            10.868000 |      0.000000 |       190.927619 |       307.228000 |        0.470000 |       307.698000 | communication | input row broadcast 196.626000 + output column reduce 110.602000                      | LN output from first column，weight tile resident/stream，Q/K/V output staging                            |
+| MHA causal attention   | M=256, K=768 |    51 | 2.062500 |      4.250000 |    8.500000 | causal K/V prefix rescan |  167.080781 |             3.893000 |      0.000000 |       173.041853 |       700.858000 |        0.000000 |       700.858000 | communication | Q scatter 32.816000 + K/V distribution 73.764000 x 8.500 + output gather 41.048000    | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM；无历史 KV cache                                |
+| Output projection      | M=192, K=256 |    44 | 1.812500 |     22.000000 |          22 | weight reload per M tile |  163.840000 |            18.788000 |      0.000000 |       169.994216 |       294.940000 |        0.000000 |       294.940000 | communication | input row broadcast 98.322000 + output column reduce 196.618000                       | output projection weight resident，attention output 按 token tile 流入                                    |
+| MoE gate/up projection | M=256, K=256 |     4 | 0.906250 |      0.375000 |           1 | full weight resident     |    3.840000 |             0.394000 |      0.000000 |         4.117263 |       200.110000 |        0.000000 |       200.110000 | communication | one-time routed-input transfer 196.626000 + per-expert gate-to-down transfer 3.484000 | gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged                              |
+| MoE down projection    | M=256, K=32  |     3 | 1.718750 |      0.187500 |           1 | full weight resident     |    1.920000 |             0.228000 |      0.000000 |         2.399425 |        12.298000 |        0.470000 |        12.768000 | communication | per-expert output reduce 12.298000 + one-time routed-output transfer 0.000000         | down expert weight 按 K tile 双缓冲，输出 tile staged                                                     |
+| LM head                | M=16, K=64   |  4096 | 2.032471 |   4748.000000 |         256 | weight reload per M tile | 3038.720000 |          3913.728000 |      0.000000 |      4125.479216 |       196.627823 |        0.000000 |      4125.479216 | tile pipeline | input column broadcast 196.626000 + vocab row reduce 0.001823                         | final norm first-row chunks column-broadcast like FFN gate/up; TP-local vocab weight tile resident/stream |
++------------------------+--------------+-------+----------+---------------+-------------+--------------------------+-------------+----------------------+---------------+------------------+------------------+-----------------+------------------+---------------+---------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------+
 
 Overlap Stages
 +--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+-------------+
@@ -43,15 +43,15 @@ Overlap Stages
 +==========================+=========================================================================================================================================+=========================================================================+=============+
 | Token embedding          | first-column PEs 从本地 3DDRAM embedding shard 按 token id gather；输出直接作为 Initial LayerNorm 输入                                  | 按 token tile 暂存 [tile, hidden_chunk]，无需整段 embedding output 常驻 |  263.748000 |
 | Initial LayerNorm        | first-column hidden chunks 做 stats reduce/broadcast；结果保留在第一列给 QKV row broadcast                                              | 只需 first-column input/output chunk、stats 和 LN 参数                  |    4.124000 |
-| QKV                      | LN output row-broadcast、QKV weight resident/stream、GEMM compute 与 column reduce 尽量流水                                             | 峰值 1.906 MiB/PE，低于有效 2.125 MiB                                   |  307.698000 |
-| MHA causal attention     | K/V tile load 与 QK/softmax/AV compute overlap；score/prob 不落 DRAM                                                                    | 峰值 2.062 MiB/PE，KV cache 不常驻                                      |  173.692999 |
-| Output Projection        | attention output token tile、oproj weight load/resident 与 GEMM overlap                                                                 | 峰值 2.000 MiB/PE                                                       |  294.940000 |
+| QKV                      | LN output row-broadcast、权重/GEMM 与 column reduce overlap                                                                             | 峰值 1.922 MiB/PE，低于有效 2.125 MiB                                   |  307.698000 |
+| MHA causal attention     | Q scatter、K/V prefix distribution 与 attention；容量重扫会重复占用 NoC                                                                 | 峰值 2.062 MiB/PE，KV cache 不常驻                                      |  700.858000 |
+| Output Projection        | attention output row broadcast、权重/GEMM 与 output column reduce overlap                                                               | 峰值 1.812 MiB/PE                                                       |  294.940000 |
 | Post-attention LayerNorm | first-row stats reduce/broadcast 后本地 LN；normalized hidden column broadcast 归入 MoE Gate/Up                                         | 只需 first-row output chunk、stats 和 LN 参数                           |    4.124000 |
-| MoE Gate/Up              | 首个 expert 前的 LN output column broadcast 与 gate/up expert weight load、GEMM tile compute overlap                                    | 峰值 0.719 MiB/PE                                                       |  196.626000 |
-| MoE Down                 | gate-to-down communication 期间可预取 down weight；down GEMM 等 activation 到位后执行                                                   | 峰值 1.172 MiB/PE                                                       |    2.100145 |
-| MoE per expert total     | gate/up tile pipeline、SwiGLU、gate-to-down communication、down tile pipeline、output reduce/store                                      | 输出 staging 已计入 down tile；不需要整段 expert activation 常驻        |   22.014408 |
+| MoE Gate/Up              | 一次 LN output column broadcast；每个 expert 的 Gate/Up 输出还需重排到 Down                                                             | 峰值 0.906 MiB/PE                                                       |  196.626000 |
+| MoE Down                 | 每个 expert 的 Down output 做 column reduce；与 store 尽量 overlap                                                                      | 峰值 1.719 MiB/PE                                                       |    2.171425 |
+| MoE per expert total     | 每个 expert 均重复 gate-to-down communication 和 down output reduce                                                                     | 输出 staging 已计入 down tile；不需要整段 expert activation 常驻        |   22.085688 |
 | MoE output LayerNorm     | MoE down/recombine 后 first-row hidden chunks 做 stats reduce/broadcast 和本地 LN                                                       | 只需 first-row output chunk、stats 和 LN 参数                           |    4.124000 |
-| LM Head                  | final norm first-row chunks 按 FFN gate/up 方式 column broadcast；LM head vocab weight load/resident、GEMM 与 horizontal reduce overlap | 峰值 2.032 MiB/PE                                                       | 4124.527449 |
+| LM Head                  | final norm first-row chunks 按 FFN gate/up 方式 column broadcast；LM head vocab weight load/resident、GEMM 与 horizontal reduce overlap | 峰值 2.032 MiB/PE                                                       | 4125.479216 |
 +--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------+-------------+
 
 End-to-End Latency
@@ -60,7 +60,7 @@ End-to-End Latency
 +===============================+==============+===============+============+============+============+=================+============+===========+=============+=============+
 | Step7 conservative serial MoE |   263.748000 |      4.258000 | 493.006000 | 315.166781 | 459.634000 |        4.258000 | 906.354000 |  4.258000 | 3250.635823 | 5701.318604 |
 | Step7 overlap lower bound     |   263.748000 |      4.124000 | 307.698000 | 167.080781 | 294.940000 |        4.124000 | 882.610000 |  4.124000 | 3038.720000 | 4967.168781 |
-| 2.5 MiB SRAM tile pipeline    |   263.748000 |      4.124000 | 307.698000 | 173.692999 | 294.940000 |        4.124000 | 896.969793 |  4.124000 | 4124.527449 | 6073.948241 |
+| 2.5 MiB SRAM tile pipeline    |   263.748000 |      4.124000 | 307.698000 | 700.858000 | 294.940000 |        4.124000 | 899.250753 |  4.124000 | 4125.479216 | 6604.345969 |
 +-------------------------------+--------------+---------------+------------+------------+------------+-----------------+------------+-----------+-------------+-------------+
 
 Modeling Notes
@@ -68,11 +68,15 @@ Modeling Notes
 - Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.
 - Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.
 - Token embedding uses one random-gather Ramulator trace per first-column PE; four first-column PE shards run in parallel.
-- Initial LayerNorm output is kept on the first column and feeds QKV row broadcast directly.
-- Post-attention LayerNorm is split from output projection; MoE input column broadcast is counted in MoE Gate/Up.
+- Initial LayerNorm output is kept on the first column and feeds QKV input redistribution directly.
+- Post-attention LayerNorm is split from output projection; MoE input redistribution is counted in MoE Gate/Up.
 - MoE output LayerNorm is modeled on first-row output chunks without an additional hidden broadcast.
 - LM head reuses the FFN gate/up-style column-broadcast plus horizontal-reduce mapping over TP-local vocab shards.
-- MoE per expert total excludes the one-time LN output column broadcast; MoE SRAM total includes it in the first expert's Gate/Up stage.
+- MoE per expert total excludes one-time routed-input/output transfers; MoE SRAM total includes them around the expert loop.
 - GEMM stages stream token/weight tiles instead of keeping full activations in SRAM.
 - MHA uses query x KV tiles; scores/probs and softmax state stay on chip within a tile.
+- Repeated MHA K/V scans also repeat the K/V NoC distribution; Q scatter and output gather remain one-time transfers.
+- Legacy mapping shards feature/K dimensions and therefore requires row/column broadcasts or reductions around QKV, MHA, output projection, and every expert.
+- communication_us is measured with BookSim; DRAM columns use Ramulator timings.
 - MoE SRAM latency is evaluated per expert, then multiplied by EP-local experts under the existing serial-expert assumption.
+- Cross-device TP all-reduce and EP all-to-all are not modeled.

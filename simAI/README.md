@@ -15,6 +15,9 @@ Qwen3-235B MoE 256卡 （TP4-DP2-PP8-EP4）训练 global batch size 64，micro b
 python prefill_qwen.py
 ```
 
+Qwen prefill 默认对 QKV、MHA、output projection 和 MoE expert 使用 16 路 token-sharded mapping；
+可用 `--prefill-mapping legacy` 恢复原来的 feature/K-sharded mapping。
+
 以上两个程序可接受`--sram`作为参数，默认值2.5MB。添加后对单个PE的SRAM最大容量进行限制，并进行粗粒度的仿真看计算通信访存是否能够overlap。
 
 # Hardware config
