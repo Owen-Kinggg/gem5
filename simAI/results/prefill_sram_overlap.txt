@@ -1,4 +1,4 @@
-Llama Prefill SRAM Overlap Search
+Llama Prefill SRAM Overlap Search (legacy mapping)
 =================================
 
 Physical SRAM/PE  : 1.25 MiB (1310720 bytes)

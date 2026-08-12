@@ -7,6 +7,9 @@ cd gem5/simAI
 python prefill_llama.py
 ```
 
+Llama prefill 默认对 QKV、MHA 和 output projection 使用 16 路 token-sharded mapping,即切分token维度到许多片上
+可用 `--prefill-mapping legacy` 恢复原来的 feature-sharded row-broadcast/column-reduce mapping。
+
 Qwen3-235B MoE 256卡 （TP4-DP2-PP8-EP4）训练 global batch size 64，micro batch=4，seq length=4096
 ```sh
 python prefill_qwen.py

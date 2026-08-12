@@ -6,6 +6,7 @@ Dimensions
 | name                     | value                     |
 +==========================+===========================+
 | model                    | meta-llama/Llama-2-70b-hf |
+| prefill_mapping          |                    legacy |
 | batch                    |                         1 |
 | seq_len                  |                      4096 |
 | vocab_size               |                     32000 |
