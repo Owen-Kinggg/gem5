@@ -1,0 +1,40 @@
+Qwen3 prefill + MoE simulation complete
+  mode                      : baseline
+  mapping                   : token
+  global batch              : 4
+  seq_len                   : 4096
+  TP / EP                   : 4 / 4
+  Token embedding           : 270.698000 us
+  MoE serial conservative   : 729.739000 us
+  MoE serial overlap        : 534.333000 us
+  LM head conservative      : 3324.851823 us
+  E2E serial conservative   : 5192.063323 us
+  E2E serial overlap        : 4614.995500 us
+  output                    : /login_home/wangzixuan/gem5/simAI/results/audit_qwen_baseline_sram2_20260827T000711Z/qwen3_prefill_baseline_latency.txt
+  SRAM limit per PE         : 2.000 MiB
+  Effective SRAM per PE     : 1.675 MiB
+  SRAM overlap E2E          : 5922.234581 us
+  output                    : /login_home/wangzixuan/gem5/simAI/results/audit_qwen_baseline_sram2_20260827T000711Z/qwen3_prefill_baseline_sram_overlap.txt
+	Command being timed: "python prefill_qwen.py --mode baseline --sram 2 --output-dir results/audit_qwen_baseline_sram2_20260827T000711Z --work-dir generated/audit_qwen_baseline_sram2_20260827T000711Z"
+	User time (seconds): 103.83
+	System time (seconds): 3.04
+	Percent of CPU this job got: 100%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:46.79
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 2289788
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 1078958
+	Voluntary context switches: 3285
+	Involuntary context switches: 290
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 273440
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

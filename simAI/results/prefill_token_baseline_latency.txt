@@ -1,0 +1,121 @@
+Llama Prefill Latency
+=====================
+
+Dimensions
++--------------------------+---------------------------+
+| name                     | value                     |
++==========================+===========================+
+| model                    | meta-llama/Llama-2-70b-hf |
+| mode                     |                  baseline |
+| prefill_mapping          |                     token |
+| batch                    |                         1 |
+| seq_len                  |                      4096 |
+| vocab_size               |                     32000 |
+| lm_vocab_tp / chunk      |               4000 / 1000 |
+| hidden_size              |                      8192 |
+| intermediate_size        |                     28672 |
+| tp                       |                         8 |
+| q_heads / kv_heads       |                    64 / 8 |
+| head_dim                 |                       128 |
+| noc_frequency_ghz        |                  1.000000 |
+| noc_flit_width_bits      |                      1024 |
+| noc_vc_buffer_flits      |                        16 |
+| noc_vc_buffer_kib_per_vc |                     2.000 |
++--------------------------+---------------------------+
+
+Hardware Config
++------------------------------+-----------------------------------------------------------------------+
+| name                         | value                                                                 |
++==============================+=======================================================================+
+| pe_array                     |                                                                 4 x 4 |
+| macs_per_pe                  |                                                                 16384 |
+| sram_capacity                |                                2 MiB/PE physical; 1.675 MiB/PE usable |
+| 3ddram_per_pe                | 8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz |
+| 3ddram_timing                |                          tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns |
+| noc_unidirectional_bandwidth |                                                          128.000 GB/s |
+| noc_router_buffer            |          80.000 KiB/router (5 input ports x 8 VCs x 16 flits x 128 B) |
+| noc_total_router_buffer      |                                           1.250 MiB across 16 routers |
++------------------------------+-----------------------------------------------------------------------+
+
+Latency Table
++------------------------------+----------------------------------------------+--------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+| stage                        | matrix                                       | per_pe                                                       | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
++==============================+==============================================+==============================================================+=============+==================+==============+===============+=====================+================+
+| Token embedding              | token_ids[4096] gather embedding[32000,8192] | first-column PE local shard [32000,2048], output [4096,2048] |    0.000000 |         0.000000 |   520.968000 |     14.342000 |          535.310000 |     535.310000 |
+| Initial LayerNorm            | hidden[4096,8192] first-column chunks        | [4096,2048] on first-column PE                               |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| Q/K/V projections (parallel) | Q[4096,8192]x[8192,1024]; K/V x[8192,128]    | M=256, K=8192, N(Q/K/V)=1024/128/128                         |  204.800000 |       155.946000 |    56.148000 |      0.786000 |          417.680000 |     245.228000 |
+| Q x K^T                      | Q x K^T, TP-local 8 heads, causal S=4096     | 4210688 causal scores max, FP32 output                       |   41.120000 |        12.840000 |     0.622000 |     14.462000 |           69.914000 |      69.914000 |
+| Softmax                      | causal scores[4210688]                       | FP32 scores -> BF16 probabilities                            |    1.606250 |         0.000000 |    13.316000 |      7.054000 |           21.976250 |      21.976250 |
+| S x V                        | softmax(QK^T) x V, TP-local 8 heads          | 4210688 BF16 probabilities max                               |   41.120000 |        12.840000 |     6.648000 |      0.470000 |           61.948000 |      61.948000 |
+| Output projection            | [4096,1024]x[1024,8192]                      | [256,1024]x[1024,8192]                                       |  163.840000 |       122.942000 |    13.672000 |     14.342000 |          314.796000 |     178.640000 |
+| Post-attention LayerNorm     | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                  |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| FFN gate/up projection       | 2 x [4096,8192]x[8192,3584]                  | 2 x [4096,2048]x[2048,896]                                   | 1146.880000 |       737.308000 |    18.820000 |     12.614000 |         1915.622000 |    1172.708000 |
+| SwiGLU                       | 2 x [4096,3584] -> [4096,3584]               | 2 x [4096,896] -> [4096,896]                                 |    2.240000 |         0.000000 |    11.630000 |      6.086000 |           19.956000 |      19.956000 |
+| FFN down projection          | [4096,3584]x[3584,8192]                      | [4096,896]x[896,2048]                                        |  573.440000 |       565.276000 |     8.440000 |     14.342000 |         1161.498000 |     593.388000 |
+| FFN output LayerNorm         | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                  |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| LM head                      | [4096,8192]x[8192,4000]                      | [4096,2048]x[2048,1000]                                      |  640.000000 |       585.244000 |    16.396000 |      6.854000 |         1248.494000 |     660.068000 |
++------------------------------+----------------------------------------------+--------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+
+Materialized DRAM Boundaries
++--------------------------+------------+-----------+--------------------------+-----------+
+| producer                 | output_mib | store_us  | consumer                 | reload_us |
++==========================+============+===========+==========================+===========+
+| Token embedding          |  16.000000 | 14.342000 | Initial LayerNorm        | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | Q projection             | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | K projection             | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | V projection             | 13.214000 |
+| Q projection             |   0.500000 |  0.470000 | Q x K^T                  |  0.458000 |
+| K projection             |   0.062500 |  0.158000 | Q x K^T                  |  0.164000 |
+| Q x K^T                  |  16.062500 | 14.462000 | Softmax                  | 13.316000 |
+| Softmax                  |   8.031250 |  7.054000 | S x V                    |  6.484000 |
+| V projection             |   0.062500 |  0.158000 | S x V                    |  0.164000 |
+| S x V                    |   0.500000 |  0.470000 | Output Projection        |  0.458000 |
+| Output Projection        |  16.000000 | 14.342000 | Post-attention LayerNorm | 13.214000 |
+| Post-attention LayerNorm |  16.000000 | 14.342000 | FFN Gate/Up              | 13.214000 |
+| FFN Gate/Up              |  14.000000 | 12.614000 | SwiGLU                   | 11.630000 |
+| SwiGLU                   |   7.000000 |  6.086000 | FFN Down                 |  5.606000 |
+| FFN Down                 |  16.000000 | 14.342000 | FFN output LayerNorm     | 13.214000 |
+| FFN output LayerNorm     |  16.000000 | 14.342000 | LM Head                  | 13.214000 |
+| LM Head                  |   7.812500 |  6.854000 | Final logits             |  0.000000 |
++--------------------------+------------+-----------+--------------------------+-----------+
+
+Fusion Read/Write Comparison
++----------------------+-------------+------------+--------------+-------------+-------------------+------------------+--------------------+-------------------+-------------------+-------------------------+----------------------+
+| region               | o1_read_mib | o1_read_us | o1_write_mib | o1_write_us | baseline_read_mib | baseline_read_us | baseline_write_mib | baseline_write_us | total_extra_rw_us | baseline_critical_rw_us | critical_extra_rw_us |
++======================+=============+============+==============+=============+===================+==================+====================+===================+===================+=========================+======================+
+| Q/K/V projections    |   36.000000 |  30.076000 |     0.625000 |    0.622000 |         68.000000 |        56.148000 |           0.625000 |          0.786000 |         26.236000 |               56.934000 |            26.236000 |
+| QK^T + Softmax + SxV |    0.625000 |   0.654000 |     0.500000 |    0.470000 |         24.718750 |        20.586000 |          24.593750 |         21.986000 |         41.448000 |               42.572000 |            41.448000 |
+| Total fusion region  |   36.625000 |  30.730000 |     1.125000 |    1.092000 |         92.718750 |        76.734000 |          25.218750 |         22.772000 |         67.684000 |               99.506000 |            67.684000 |
++----------------------+-------------+------------+--------------+-------------+-------------------+------------------+--------------------+-------------------+-------------------+-------------------------+----------------------+
+
+Summary
++---------------------------------------+-------------+
+| item                                  | latency_us  |
++=======================================+=============+
+| Token embedding                       |  535.310000 |
+| Initial LayerNorm conservative        |   34.376000 |
+| Q/K/V parallel conservative           |  417.680000 |
+| QK^T + Softmax + SxV conservative     |  153.838250 |
+| Output Projection conservative        |  314.796000 |
+| Post-attention LayerNorm conservative |   34.376000 |
+| FFN conservative                      | 3097.076000 |
+| FFN output LayerNorm conservative     |   34.376000 |
+| LM head conservative                  | 1248.494000 |
+| E2E conservative                      | 5870.322250 |
+| E2E overlap lower bound               | 3661.856250 |
++---------------------------------------+-------------+
+
+Notes
+- Times are in microseconds.
+- BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.
+- Conservative E2E serializes DRAM, NoC, compute, and store within each stage.
+- Token embedding uses a deterministic synthetic random token-id trace over each first-column PE's compact local embedding shard.
+- Every reported materialized boundary writes its output to local 3D DRAM and reloads it at the consumer; O2 removes QKV-to-MHA, MHA-to-Output-Projection, and Output-Projection-to-LayerNorm2 boundaries.
+- In baseline mode, Q/K/V may be interleaved but share one fixed MAC/NoC/DRAM budget; MAC and DRAM service add, while the shared input NoC transpose is charged once.
+- Baseline group overlap is total boundary input + max(sum(tile pipelines), unique NoC service) + total boundary output.
+- QK^T scores are materialized as FP32; Softmax probabilities are materialized as BF16.
+- Fusion Read/Write Comparison treats Q/K/V DRAM traffic as shared-resource service; SRAM capacity-induced rereads are reported separately in the SRAM tile table.
+- Boundary input loads and output stores are serialized around each operator and are not hidden by adjacent operators.
+- Gate/Up, SwiGLU, and Down use separate DRAM boundaries; their intermediate tensors are written and reloaded explicitly.
+- LM head reuses the FFN gate/up-style mapping: final normalized first-row hidden chunks column-broadcast to PE rows, and TP-local vocab shards are reduced horizontally.
+- Overlap timing is boundary input load + max(internal DRAM/NoC/compute pipelines) + boundary output store.

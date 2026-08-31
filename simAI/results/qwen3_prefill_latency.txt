@@ -1,4 +1,4 @@
-Qwen3 Prefill + MoE Latency
+Qwen3 Prefill + MoE Latency (o1)
 ============================
 
 Dimensions
@@ -7,7 +7,8 @@ Dimensions
 +==========================+======================+
 | model                    | Qwen/Qwen3-235B-A22B |
 | model_type               |            qwen3_moe |
-| prefill_mapping          |               legacy |
+| mode                     |                   o1 |
+| prefill_mapping          |                token |
 | global_batch             |                    4 |
 | seq_len                  |                 4096 |
 | vocab_size               |               151936 |
@@ -31,7 +32,7 @@ Hardware Config
 +==============================+=======================================================================+
 | pe_array                     |                                                                 4 x 4 |
 | macs_per_pe                  |                                                                 16384 |
-| sram_capacity                |                              2.5 MiB/PE physical; 2.125 MiB/PE usable |
+| sram_capacity                |                                2 MiB/PE physical; 1.675 MiB/PE usable |
 | 3ddram_per_pe                | 8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz |
 | 3ddram_timing                |                          tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns |
 | noc_unidirectional_bandwidth |                                                          128.000 GB/s |
@@ -40,34 +41,46 @@ Hardware Config
 +------------------------------+-----------------------------------------------------------------------+
 
 Latency Table
-+--------------------------+---------------------------------------------------------------+----------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
-| stage                    | matrix                                                        | per_pe                                                                                       | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
-+==========================+===============================================================+==============================================================================================+=============+==================+==============+===============+=====================+================+
-| Token embedding          | token_ids[4096] gather embedding[151936,4096]                 | first-column PE local shard [151936,1024], output [4096,1024]                                |    0.000000 |         0.000000 |   263.748000 |      0.000000 |          263.748000 |     263.748000 |
-| Initial LayerNorm        | hidden[4096,4096] first-column chunks                         | [4096,1024] on first-column PE                                                               |    2.560000 |         1.564000 |     0.134000 |      0.000000 |            4.258000 |       4.124000 |
-| QKV generation           | [4096,4096]x[4096,2304]                                       | [4096,1024]x[1024,576]                                                                       |  184.320000 |       307.228000 |     0.988000 |      0.470000 |          493.006000 |     307.698000 |
-| MHA causal attention     | TP-local 16 Q heads, 1 KV head, causal S=4096                 | 1 Q head x full sequence tokens                                                              |  167.080781 |       147.628000 |     0.458000 |      0.000000 |          315.166781 |     167.080781 |
-| Output projection        | [4096,2048]x[2048,4096]                                       | [4096,512]x[512,1024]                                                                        |  163.840000 |       294.940000 |     0.854000 |      0.000000 |          459.634000 |     294.940000 |
-| Post-attention LayerNorm | hidden[4096,4096] first-row chunks                            | [4096,1024] on first-row PE                                                                  |    2.560000 |         1.564000 |     0.134000 |      0.000000 |            4.258000 |       4.124000 |
-| MoE gate/up/down serial  | 32 experts x (2x[256,4096]x[4096,384] + [256,384]x[384,4096]) | gate/up 2x[256,1024]x[1024,96], down [256,96]x[96,1024], includes LN output column broadcast |  184.800000 |       701.650000 |    19.904000 |     15.040000 |          906.354000 |     882.610000 |
-| MoE output LayerNorm     | hidden[4096,4096] first-row chunks                            | [4096,1024] on first-row PE                                                                  |    2.560000 |         1.564000 |     0.134000 |      0.000000 |            4.258000 |       4.124000 |
-| LM head                  | [4096,4096]x[4096,37984]                                      | [4096,1024]x[1024,9496]                                                                      | 3038.720000 |       196.627823 |    15.288000 |      0.000000 |         3250.635823 |    3038.720000 |
-+--------------------------+---------------------------------------------------------------+----------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
++------------------------------+---------------------------------------------------------------+-------------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+| stage                        | matrix                                                        | per_pe                                                                                          | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
++==============================+===============================================================+=================================================================================================+=============+==================+==============+===============+=====================+================+
+| Token embedding              | token_ids[4096] gather embedding[151936,4096]                 | first-column PE local shard [151936,1024], output [4096,1024]                                   |    0.000000 |         0.000000 |   263.748000 |      6.950000 |          270.698000 |     270.698000 |
+| Initial LayerNorm            | hidden[4096,4096] first-column chunks                         | [4096,1024] on first-column PE                                                                  |    2.560000 |         1.564000 |     6.532000 |      6.950000 |           17.606000 |      17.472000 |
+| QKV generation               | [4096,4096]x[4096,2304]                                       | [256,4096]x[4096,2304]                                                                          |  184.320000 |        78.122000 |    21.196000 |      1.054000 |          284.692000 |     191.772000 |
+| MHA causal attention         | TP-local 16 Q heads, 1 KV head, causal S=4096                 | 16 Q heads x 256 interleaved tokens                                                             |  167.692500 |        25.640000 |     2.696000 |      2.604000 |          198.632500 |     196.986500 |
+| Output projection            | [4096,2048]x[2048,4096]                                       | [256,2048]x[2048,4096]                                                                          |  163.840000 |        61.502000 |    14.068000 |      6.950000 |          246.360000 |     171.644000 |
+| Post-attention LayerNorm     | hidden[4096,4096] first-row chunks                            | [4096,1024] on first-row PE                                                                     |    2.560000 |         1.564000 |     6.532000 |      6.950000 |           17.606000 |      17.472000 |
+| MoE gate/up/down serial (o1) | 32 experts x (2x[256,4096]x[4096,384] + [256,384]x[384,4096]) | 16 routed tokens/expert; complete local expert weights; no intra-PE-array gate/down collectives |  184.440000 |       278.895000 |   244.734000 |     13.030000 |          721.099000 |     525.693000 |
+| MoE output LayerNorm         | hidden[4096,4096] first-row chunks                            | [4096,1024] on first-row PE                                                                     |    2.560000 |         1.564000 |     6.532000 |      6.950000 |           17.606000 |      17.472000 |
+| LM head                      | [4096,4096]x[4096,37984]                                      | [4096,1024]x[1024,9496]                                                                         | 3038.720000 |       196.627823 |    21.686000 |     67.818000 |         3324.851823 |    3112.936000 |
++------------------------------+---------------------------------------------------------------+-------------------------------------------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+
+MoE Operator Breakdown
++--------------------------------+-------+------------+------------------+--------------+---------------+
+| operator                       | count | compute_us | communication_us | dram_read_us | dram_write_us |
++================================+=======+============+==================+==============+===============+
+| Routed input (once)            |     1 |   0.000000 |       155.953000 |     6.398000 |      0.000000 |
+| Gate/Up + SwiGLU (per expert)  |     1 |   3.843750 |         0.000000 |     4.814000 |      0.000000 |
+| Gate/Up + SwiGLU (all experts) |    32 | 123.000000 |         0.000000 |   154.048000 |      0.000000 |
+| Down (per expert)              |     1 |   1.920000 |         0.000000 |     2.438000 |      0.190000 |
+| Down (all experts)             |    32 |  61.440000 |         0.000000 |    78.016000 |      6.080000 |
+| Routed output/recombine (once) |     1 |   0.000000 |       122.942000 |     6.272000 |      6.950000 |
++--------------------------------+-------+------------+------------------+--------------+---------------+
 
 MoE Serial Experts
 +-------------------+---------+--------+------------+------------------+--------------+---------------+---------------------+----------------+
 | scope             | experts | tokens | compute_us | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
 +===================+=========+========+============+==================+==============+===============+=====================+================+
-| single expert     |       1 |    256 |   5.775000 |        15.782000 |     0.622000 |      0.470000 |           22.179000 |      21.557000 |
-| 32 experts serial |      32 |   8192 | 184.800000 |       505.024000 |    19.904000 |     15.040000 |          709.728000 |     689.824000 |
+| single expert     |       1 |     16 |   5.763750 |         0.000000 |     7.252000 |      0.190000 |           13.205750 |       7.445750 |
+| 32 experts serial |      32 |    512 | 184.440000 |         0.000000 |   232.064000 |      6.080000 |          422.584000 |     238.264000 |
 +-------------------+---------+--------+------------+------------------+--------------+---------------+---------------------+----------------+
 
 End-to-End
 +--------------------------------+--------------+---------------+------------+------------+------------+-----------------+------------+-----------+-------------+-------------+
 | metric                         | embedding_us | initial_ln_us | qkv_us     | mha_us     | oproj_us   | post_attn_ln_us | moe_us     | moe_ln_us | lm_head_us  | e2e_us      |
 +================================+==============+===============+============+============+============+=================+============+===========+=============+=============+
-| Conservative serial MoE        |   263.748000 |      4.258000 | 493.006000 | 315.166781 | 459.634000 |        4.258000 | 906.354000 |  4.258000 | 3250.635823 | 5701.318604 |
-| Serial MoE overlap lower bound |   263.748000 |      4.124000 | 307.698000 | 167.080781 | 294.940000 |        4.124000 | 882.610000 |  4.124000 | 3038.720000 | 4967.168781 |
+| Conservative serial MoE        |   270.698000 |     17.606000 | 284.692000 | 198.632500 | 246.360000 |       17.606000 | 721.099000 | 17.606000 | 3324.851823 | 5099.151323 |
+| Serial MoE overlap lower bound |   270.698000 |     17.472000 | 191.772000 | 196.986500 | 171.644000 |       17.472000 | 525.693000 | 17.472000 | 3112.936000 | 4522.145500 |
 +--------------------------------+--------------+---------------+------------+------------+------------+-----------------+------------+-----------+-------------+-------------+
 
 Notes
@@ -76,10 +89,12 @@ Notes
 - Scope is one physical device: one TP shard inside one EP rank on a 4x4 PE array.
 - EP ranks process different batch items, so EP ranks are not summed into one device latency.
 - Token embedding uses a deterministic synthetic random token-id trace over each first-column PE's compact local embedding shard.
-- Initial LayerNorm leaves normalized hidden chunks on the first column, so QKV reuses them instead of reloading input activations from DRAM.
-- Post-attention LayerNorm includes stats exchange and local norm/gamma/beta; the normalized hidden column broadcast is counted in MoE gate/up.
-- MoE output LayerNorm is modeled after MoE down/recombine with first-row chunks; no extra hidden output broadcast is included.
+- Every listed operator boundary is materialized in local 3DDRAM and reloaded by its consumer.
+- O1 keeps the QKV projection fused and keeps QxK^T/Softmax/SxV inside one MHA operator; baseline materializes all three attention sub-operators.
+- O2 fuses LayerNorm1/QKV/attention/Output Projection/LayerNorm2 as QKV_ATTN_PROJ; local K/V may still spill to 3DDRAM for capacity-induced attention rescans.
+- Baseline and O2 materialize post-SwiGLU Gate/Up output before independent Down; O1 keeps that per-expert handoff on chip.
+- Baseline QK scores are FP32: Softmax reloads 4 bytes per score, while its output probabilities are BF16.
 - LM head reuses the FFN gate/up-style mapping: final normalized first-row hidden chunks column-broadcast to PE rows, and TP-local vocab shards are reduced horizontally.
-- MoE Serial Experts table reports only repeated expert body work; the one-time LN output column broadcast is added in the main MoE stage.
+- One-time routed input/output communication is separated from per-expert Gate/Up and Down work.
 - MoE gate means expert gate_proj, not router logits; router softmax/topk is not modeled.
 - Cross-device TP all-reduce and EP all-to-all are not modeled.

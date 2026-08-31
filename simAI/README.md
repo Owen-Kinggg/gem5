@@ -12,13 +12,15 @@ Llama prefill 默认对 QKV、MHA 和 output projection 使用 16 路 token-shar
 
 Qwen3-235B MoE 256卡 （TP4-DP2-PP8-EP4）训练 global batch size 64，micro batch=4，seq length=4096
 ```sh
-python prefill_qwen.py
+python prefill_qwen.py --mode o1 --sram 2
+python prefill_qwen.py --mode baseline --sram 2
+python prefill_qwen.py --mode o2 --sram 2
 ```
 
 Qwen prefill 默认对 QKV、MHA、output projection 和 MoE expert 使用 16 路 token-sharded mapping；
 可用 `--prefill-mapping legacy` 恢复原来的 feature/K-sharded mapping。
 
-以上两个程序可接受`--sram`作为参数，默认值2.5MB。添加后对单个PE的SRAM最大容量进行限制，并进行粗粒度的仿真看计算通信访存是否能够overlap。
+以上两个程序可接受`--sram`作为参数，默认值2.5MB。Qwen 的 `o1` 模式兼容原有融合算子，`baseline` 模式会拆分并物化 attention 与 MoE 子算子边界；`o2` 将 LayerNorm1、QKV、attention、Output Projection 和 LayerNorm2 融合为 `QKV_ATTN_PROJ`，但 MoE Gate/Up 与 Down 仍为独立算子。SRAM 容量不足引起的重复 DRAM 读取，以及算子边界的 DRAM 写回/重载，都会计入延迟。
 
 # Hardware config
 

@@ -1,0 +1,127 @@
+Llama Prefill SRAM Overlap Search (baseline, token mapping)
+=================================
+
+Physical SRAM/PE  : 2 MiB (2097152 bytes)
+Usable SRAM/PE    : 1.675 MiB (1756364 bytes)
+Usable model      : 0.90 ratio, 128.0 KiB reserved
+Tile overhead     : 0.015000 us/tile, bank efficiency 0.97
+Peak selected SRAM: 1.652 MiB/PE (LM head)
+Mode              : baseline
+Seq length        : 4096
+SRAM overlap E2E  : 4075.675650 us
+
+Hardware Config
++------------------------------+-----------------------------------------------------------------------+
+| name                         | value                                                                 |
++==============================+=======================================================================+
+| pe_array                     |                                                                 4 x 4 |
+| macs_per_pe                  |                                                                 16384 |
+| sram_capacity                |                                2 MiB/PE physical; 1.675 MiB/PE usable |
+| 3ddram_per_pe                | 8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz |
+| 3ddram_timing                |                          tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns |
+| noc_unidirectional_bandwidth |                                                          128.000 GB/s |
+| noc_router_buffer            |          80.000 KiB/router (5 input ports x 8 VCs x 16 flits x 128 B) |
+| noc_total_router_buffer      |                                           1.250 MiB across 16 routers |
++------------------------------+-----------------------------------------------------------------------+
+
+Materialized DRAM Boundaries
++--------------------------+------------+-----------+--------------------------+-----------+
+| producer                 | output_mib | store_us  | consumer                 | reload_us |
++==========================+============+===========+==========================+===========+
+| Token embedding          |  16.000000 | 14.342000 | Initial LayerNorm        | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | Q projection             | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | K projection             | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | V projection             | 13.214000 |
+| Q projection             |   0.500000 |  0.470000 | Q x K^T                  |  0.458000 |
+| K projection             |   0.062500 |  0.158000 | Q x K^T                  |  0.164000 |
+| Q x K^T                  |  16.062500 | 14.462000 | Softmax                  | 13.316000 |
+| Softmax                  |   8.031250 |  7.054000 | S x V                    |  6.484000 |
+| V projection             |   0.062500 |  0.158000 | S x V                    |  0.164000 |
+| S x V                    |   0.500000 |  0.470000 | Output Projection        |  0.458000 |
+| Output Projection        |  16.000000 | 14.342000 | Post-attention LayerNorm | 13.214000 |
+| Post-attention LayerNorm |  16.000000 | 14.342000 | FFN Gate/Up              | 13.214000 |
+| FFN Gate/Up              |  14.000000 | 12.614000 | SwiGLU                   | 11.630000 |
+| SwiGLU                   |   7.000000 |  6.086000 | FFN Down                 |  5.606000 |
+| FFN Down                 |  16.000000 | 14.342000 | FFN output LayerNorm     | 13.214000 |
+| FFN output LayerNorm     |  16.000000 | 14.342000 | LM Head                  | 13.214000 |
+| LM Head                  |   7.812500 |  6.854000 | Final logits             |  0.000000 |
++--------------------------+------------+-----------+--------------------------+-----------+
+
+Fusion Read/Write Comparison
++----------------------+-------------+------------+--------------+-------------+-------------------+------------------+--------------------+-------------------+-------------------+-------------------------+----------------------+
+| region               | o1_read_mib | o1_read_us | o1_write_mib | o1_write_us | baseline_read_mib | baseline_read_us | baseline_write_mib | baseline_write_us | total_extra_rw_us | baseline_critical_rw_us | critical_extra_rw_us |
++======================+=============+============+==============+=============+===================+==================+====================+===================+===================+=========================+======================+
+| Q/K/V projections    |   36.000000 |  30.076000 |     0.625000 |    0.622000 |         68.000000 |        56.148000 |           0.625000 |          0.786000 |         26.236000 |               56.934000 |            26.236000 |
+| QK^T + Softmax + SxV |    0.625000 |   0.654000 |     0.500000 |    0.470000 |         24.718750 |        20.586000 |          24.593750 |         21.986000 |         41.448000 |               42.572000 |            41.448000 |
+| Total fusion region  |   36.625000 |  30.730000 |     1.125000 |    1.092000 |         92.718750 |        76.734000 |          25.218750 |         22.772000 |         67.684000 |               99.506000 |            67.684000 |
++----------------------+-------------+------------+--------------+-------------+-------------------+------------------+--------------------+-------------------+-------------------+-------------------------+----------------------+
+
+QKV Shared Resource Accounting
++----------+---------------------+-----------------+------------------+------------------+----------------+--------------------------+----------------+-------------------+------------+
+| mode     | activation_read_mib | weight_read_mib | output_write_mib | input_service_us | mac_compute_us | tile_pipeline_service_us | noc_service_us | output_service_us | group_us   |
++==========+=====================+=================+==================+==================+================+==========================+================+===================+============+
+| baseline |           48.000000 |       36.000000 |         0.625000 |        39.642000 |     204.800000 |               213.068818 |     155.946000 |          0.786000 | 253.496818 |
++----------+---------------------+-----------------+------------------+------------------+----------------+--------------------------+----------------+-------------------+------------+
+
+Tile Choices
++------------------------+---------------------+-------+----------+---------------+-------------+--------------------------------------+-------------+----------------------+---------------+------------------+------------------+-----------------+------------------+------------------------------------------+---------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------+
+| stage                  | tile                | tiles | sram_mib | dram_read_mib | read_passes | reuse                                | compute_us  | weight_or_kv_load_us | input_load_us | tile_pipeline_us | communication_us | output_store_us | stage_overlap_us | bottleneck                               | communication_detail                                                | note                                                                                                                     |
++========================+=====================+=======+==========+===============+=============+======================================+=============+======================+===============+==================+==================+=================+==================+==========================================+=====================================================================+==========================================================================================================================+
+| Q projection           | M=128, K=320        |    52 | 1.531250 |     32.000000 |       2.000 | weight reload per M tile             |  163.840000 |            26.428000 |     13.214000 |       170.203388 |       155.946000 |        0.470000 |       183.887388 | tile pipeline                            | shared Q/K/V input feature-to-token transpose charged once here     | baseline independent Q projection; input is reloaded from DRAM, the NoC input tile is shared, and output is materialized |
+| K projection           | M=256, K=768        |    11 | 1.125000 |      2.000000 |       1.000 | weight reload per M tile             |   20.480000 |             1.646000 |     13.214000 |        21.432715 |         0.000000 |        0.158000 |        34.804715 | tile pipeline                            | shared input feature-to-token transpose charged in Q row            | baseline independent K projection; input is reloaded from DRAM, the NoC input tile is shared, and output is materialized |
+| V projection           | M=256, K=768        |    11 | 1.125000 |      2.000000 |       1.000 | weight reload per M tile             |   20.480000 |             1.646000 |     13.214000 |        21.432715 |         0.000000 |        0.158000 |        34.804715 | tile pipeline                            | shared input feature-to-token transpose charged in Q row            | baseline independent V projection; input is reloaded from DRAM, the NoC input tile is shared, and output is materialized |
+| Q x K^T                | M=256, K=1024       |    20 | 1.562500 |      4.500000 |       4.500 | causal K prefix rescan               |   41.120000 |             3.843000 |      0.622000 |        42.798503 |        12.840000 |       14.462000 |        71.592503 | local K pipeline after K materialization | one-time K all-gather 12.840000                                     | baseline Q x K^T；K tile 与计算流水；算子输出在边界写回 3DDRAM                                                           |
+| S x V                  | M=256, K=1536       |    15 | 1.625000 |      4.500000 |       4.500 | causal V prefix rescan               |   41.120000 |             3.843000 |      6.648000 |        42.723503 |        12.840000 |        0.470000 |        63.551503 | local V pipeline after V materialization | one-time V all-gather 12.840000                                     | baseline S x V；V tile 与计算流水；算子输出在边界写回 3DDRAM                                                             |
+| Output projection      | M=256, K=256, N=512 |    64 | 1.500000 |     23.500000 |       1.000 | weight 1 pass(es), input 16 pass(es) |  163.840000 |            20.084000 |      0.458000 |       170.073685 |       122.942000 |       14.342000 |       184.873685 | tile pipeline                            | token-to-feature output transpose 122.942000                        | token-local projection; output is transposed back to four feature shards                                                 |
+| FFN gate/up projection | M=128, K=32         |  2048 | 1.546875 |    224.000000 |      32.000 | weight reload per M tile             | 1146.880000 |           179.392000 |     13.214000 |      1391.786604 |       737.308000 |       12.614000 |      1417.614604 | tile pipeline                            | LN output column broadcast 393.234000 + gate/up reduce 344.074000   | gate/up 两套权重按 K tile 双缓冲，SwiGLU input/output tile staged                                                        |
+| FFN down projection    | M=96, K=64          |   602 | 1.648438 |    150.500000 |      43.000 | weight reload per M tile             |  573.440000 |           121.862000 |      5.606000 |       701.297848 |       565.276000 |       14.342000 |       721.245848 | tile pipeline                            | gate/up output broadcast 172.050000 + down output reduce 393.226000 | down weight 按 K tile 双缓冲，输出 tile staged                                                                           |
+| LM head                | M=128, K=384        |   192 | 1.652344 |    125.000000 |      32.000 | weight reload per M tile             |  640.000000 |           101.824000 |     13.214000 |       663.270439 |       585.244000 |        6.854000 |       683.338439 | tile pipeline                            | input column broadcast 393.234000 + vocab row reduce 192.010000     | final norm first-row chunks column-broadcast like FFN gate/up; TP-local vocab weight tile resident/stream                |
++------------------------+---------------------+-------+----------+---------------+-------------+--------------------------------------+-------------+----------------------+---------------+------------------+------------------+-----------------+------------------+------------------------------------------+---------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------+
+
+Overlap Stages
++------------------------------+---------------------------------------------------------------------------------------------------+----------------------------------------------------------+-------------+
+| stage                        | overlap                                                                                           | sram                                                     | latency_us  |
++==============================+===================================================================================================+==========================================================+=============+
+| Token embedding              | first-column PEs 完成 embedding gather 后，将 [S, hidden_chunk] 完整写回本地 3DDRAM               | 算子边界强制写回；Initial LayerNorm 不直接消费 SRAM 输出 |  535.310000 |
+| Initial LayerNorm            | 先从 3DDRAM 读 embedding output，再做 stats reduce/broadcast 和 LN，最后写回 normalized hidden    | 输入读回和输出写回位于算子边界，不能与相邻算子 overlap   |   34.240000 |
+| Q/K/V projections (parallel) | Q、K、V 可并行调度，但共享固定 MAC/NoC/DRAM；MAC/DRAM 三路服务量相加，输入 NoC transpose 只计一次 | 单 pipeline 峰值 1.531 MiB/PE；Q/K/V tile 选择仍分别列出 |  253.496818 |
+| Q x K^T                      | 分别读 Q/K；K 分发与 QK tile 流水；FP32 scores 写回 3DDRAM                                        | 峰值 1.562 MiB/PE；causal K prefix rescan                |   71.592503 |
+| Softmax                      | 从 3DDRAM 读 FP32 scores，计算后将 BF16 probabilities 写回                                        | 严格算子边界；scores/probabilities 不与相邻算子片上直传  |   21.976250 |
+| S x V                        | 分别读 probabilities/V；V 分发与 SxV tile 流水；attention output 写回                             | 峰值 1.625 MiB/PE；causal V prefix rescan                |   63.551503 |
+| Output Projection            | 每 PE 对本地 token shard 计算完整 hidden output；随后转置回 first-row feature shards              | 峰值 1.500 MiB/PE；weight 1 pass(es), input 16 pass(es)  |  184.873685 |
+| Post-attention LayerNorm     | 从 3DDRAM 读 projection output，完成 stats/LN 后将 normalized hidden 写回                         | FFN Gate/Up 必须从 3DDRAM 重新读入，不再片上直传         |   34.240000 |
+| FFN Gate/Up                  | 从 3DDRAM 读 LN output；column broadcast、权重和 GEMM/reduce overlap；gate/up output 写回         | 峰值 1.547 MiB/PE；weight reload per M tile              | 1417.614604 |
+| SwiGLU                       | 从 3DDRAM 读 gate/up output，完成 SwiGLU 后将 intermediate activation 写回 3DDRAM                 | 严格算子边界，无 Gate/Up 到 Down 的 SRAM 直传            |   19.956000 |
+| FFN Down                     | 从 3DDRAM 读 SwiGLU output；broadcast、down weight 和 GEMM/reduce overlap；结果写回               | 峰值 1.648 MiB/PE；weight reload per M tile              |  721.245848 |
+| FFN output LayerNorm         | 从 3DDRAM 读 Down output，完成 stats/LN 后写回 final normalized hidden                            | LM Head 必须重新从 3DDRAM 读取                           |   34.240000 |
+| LM Head                      | 从 3DDRAM 读 final norm output；broadcast、权重、GEMM/reduce overlap；最终 logits 写回 3DDRAM     | 峰值 1.652 MiB/PE；weight reload per M tile              |  683.338439 |
++------------------------------+---------------------------------------------------------------------------------------------------+----------------------------------------------------------+-------------+
+
+End-to-End Latency
++--------------------------+--------------+---------------+------------+------------+------------+-----------------+-------------+-----------+-------------+-------------+
+| metric                   | embedding_us | initial_ln_us | qkv_us     | mha_us     | oproj_us   | post_attn_ln_us | ffn_us      | ffn_ln_us | lm_head_us  | e2e_us      |
++==========================+==============+===============+============+============+============+=================+=============+===========+=============+=============+
+| Conservative             |   535.310000 |     34.376000 | 417.680000 | 153.838250 | 314.796000 |       34.376000 | 3097.076000 | 34.376000 | 1248.494000 | 5870.322250 |
+| Overlap lower bound      |   535.310000 |     34.240000 | 245.228000 | 153.838250 | 178.640000 |       34.240000 | 1786.052000 | 34.240000 |  660.068000 | 3661.856250 |
+| 2 MiB SRAM tile pipeline |   535.310000 |     34.240000 | 253.496818 | 157.120256 | 184.873685 |       34.240000 | 2158.816452 | 34.240000 |  683.338439 | 4075.675650 |
++--------------------------+--------------+---------------+------------+------------+------------+-----------------+-------------+-----------+-------------+-------------+
+
+Modeling Notes
+- BF16 activation/weight and FP32 accumulator are used for SRAM estimates.
+- Physical SRAM is derated before tile selection to reserve space for code, DMA descriptors, FIFOs, metadata, and scratch.
+- Tile pipeline time includes per-tile control/barrier overhead and a small-tile efficiency penalty.
+- Token embedding uses one random-gather Ramulator trace per first-column PE; four first-column PE shards run in parallel.
+- Every listed operator boundary is materialized in local 3D DRAM, including Gate/Up -> SwiGLU -> Down; O2 passes QKV, MHA, and OProj outputs directly to the next fused sub-operator on chip.
+- Baseline materializes Q/K/V separately; parallel scheduling shares a fixed total MAC/NoC/DRAM budget instead of duplicating full resources.
+- Baseline QKV stage is sum(input loads) + max(sum(tile pipelines), unique NoC service) + sum(output stores); the shared input transpose is charged once.
+- Baseline additionally materializes FP32 QK^T scores and BF16 Softmax probabilities.
+- Fusion Read/Write Comparison includes a Q/K/V-parallel critical-path column and excludes capacity-induced K/V rescans; rescans appear in Tile Choices.
+- input_load_us and output_store_us are serialized around the internal tile/communication overlap.
+- LM head reuses the FFN gate/up-style column-broadcast plus horizontal-reduce mapping over TP-local vocab shards.
+- GEMM is output-stationary: an M tile keeps its FP32 accumulators across K; a non-resident weight matrix is reread once per M tile.
+- A complete GEMM weight is read once only when it fits beside input buffers, accumulators, and output staging in effective SRAM.
+- The selected output-stationary GEMM tiles keep partial sums on chip, so capacity-induced partial-sum DRAM spills are not added; a tile that cannot hold its accumulator/output is infeasible.
+- MHA has no historical KV cache. It uses only current-prefill K/V; when full current-sequence K/V is not resident, each query tile rereads its causal K/V prefix.
+- K/V is all-gathered once and persisted in local 3D DRAM; capacity-induced prefix rescans are local DRAM reads, not repeated NoC transfers.
+- Reported dram_read_mib and weight_or_kv_load_us include capacity-induced rereads; repeated latency scales the measured one-pass Ramulator result.
+- Baseline Q/K/V projections each reload the LayerNorm output and may interleave, but fixed MAC/NoC/DRAM service is shared and summed. QK^T and SxV serialize one-time K or V materialization before their local tile pipelines.

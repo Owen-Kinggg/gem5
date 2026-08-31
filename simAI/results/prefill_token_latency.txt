@@ -1,0 +1,99 @@
+Llama Prefill Latency
+=====================
+
+Dimensions
++--------------------------+---------------------------+
+| name                     | value                     |
++==========================+===========================+
+| model                    | meta-llama/Llama-2-70b-hf |
+| prefill_mapping          |                     token |
+| batch                    |                         1 |
+| seq_len                  |                      4096 |
+| vocab_size               |                     32000 |
+| lm_vocab_tp / chunk      |               4000 / 1000 |
+| hidden_size              |                      8192 |
+| intermediate_size        |                     28672 |
+| tp                       |                         8 |
+| q_heads / kv_heads       |                    64 / 8 |
+| head_dim                 |                       128 |
+| noc_frequency_ghz        |                  1.000000 |
+| noc_flit_width_bits      |                      1024 |
+| noc_vc_buffer_flits      |                        16 |
+| noc_vc_buffer_kib_per_vc |                     2.000 |
++--------------------------+---------------------------+
+
+Hardware Config
++------------------------------+-----------------------------------------------------------------------+
+| name                         | value                                                                 |
++==============================+=======================================================================+
+| pe_array                     |                                                                 4 x 4 |
+| macs_per_pe                  |                                                                 16384 |
+| sram_capacity                |                              1.5 MiB/PE physical; 1.225 MiB/PE usable |
+| 3ddram_per_pe                | 8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz |
+| 3ddram_timing                |                          tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns |
+| noc_unidirectional_bandwidth |                                                          128.000 GB/s |
+| noc_router_buffer            |          80.000 KiB/router (5 input ports x 8 VCs x 16 flits x 128 B) |
+| noc_total_router_buffer      |                                           1.250 MiB across 16 routers |
++------------------------------+-----------------------------------------------------------------------+
+
+Latency Table
++--------------------------+----------------------------------------------+--------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+| stage                    | matrix                                       | per_pe                                                       | compute_us  | communication_us | dram_load_us | dram_store_us | e2e_conservative_us | e2e_overlap_us |
++==========================+==============================================+==============================================================+=============+==================+==============+===============+=====================+================+
+| Token embedding          | token_ids[4096] gather embedding[32000,8192] | first-column PE local shard [32000,2048], output [4096,2048] |    0.000000 |         0.000000 |   520.968000 |     14.342000 |          535.310000 |     535.310000 |
+| Initial LayerNorm        | hidden[4096,8192] first-column chunks        | [4096,2048] on first-column PE                               |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| QKV generation           | [4096,8192]x[8192,1280]                      | [256,8192]x[8192,1280]                                       |  204.800000 |       155.946000 |    30.076000 |      0.622000 |          391.444000 |     218.636000 |
+| MHA causal attention     | TP-local 8 Q heads, 1 KV head, causal S=4096 | 8 Q heads x 256 interleaved tokens; K/V all-gathered once    |   83.846250 |        25.640000 |     0.654000 |      0.470000 |          110.610250 |     112.312250 |
+| Output projection        | [4096,1024]x[1024,8192]                      | [256,1024]x[1024,8192]                                       |  163.840000 |       122.942000 |    13.672000 |     14.342000 |          314.796000 |     178.640000 |
+| Post-attention LayerNorm | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                  |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| FFN gate/up projection   | 2 x [4096,8192]x[8192,3584]                  | 2 x [4096,2048]x[2048,896]                                   | 1146.880000 |       737.308000 |    18.820000 |     12.614000 |         1915.622000 |    1172.708000 |
+| SwiGLU                   | 2 x [4096,3584] -> [4096,3584]               | 2 x [4096,896] -> [4096,896]                                 |    2.240000 |         0.000000 |    11.630000 |      6.086000 |           19.956000 |      19.956000 |
+| FFN down projection      | [4096,3584]x[3584,8192]                      | [4096,896]x[896,2048]                                        |  573.440000 |       565.276000 |     8.440000 |     14.342000 |         1161.498000 |     593.388000 |
+| FFN output LayerNorm     | hidden[4096,8192] first-row chunks           | [4096,2048] on first-row PE                                  |    5.120000 |         1.564000 |    13.350000 |     14.342000 |           34.376000 |      34.240000 |
+| LM head                  | [4096,8192]x[8192,4000]                      | [4096,2048]x[2048,1000]                                      |  640.000000 |       585.244000 |    16.396000 |      6.854000 |         1248.494000 |     660.068000 |
++--------------------------+----------------------------------------------+--------------------------------------------------------------+-------------+------------------+--------------+---------------+---------------------+----------------+
+
+Materialized DRAM Boundaries
++--------------------------+------------+-----------+--------------------------+-----------+
+| producer                 | output_mib | store_us  | consumer                 | reload_us |
++==========================+============+===========+==========================+===========+
+| Token embedding          |  16.000000 | 14.342000 | Initial LayerNorm        | 13.214000 |
+| Initial LayerNorm        |  16.000000 | 14.342000 | QKV                      | 13.214000 |
+| QKV                      |   0.625000 |  0.622000 | MHA                      |  0.654000 |
+| MHA                      |   0.500000 |  0.470000 | Output Projection        |  0.458000 |
+| Output Projection        |  16.000000 | 14.342000 | Post-attention LayerNorm | 13.214000 |
+| Post-attention LayerNorm |  16.000000 | 14.342000 | FFN Gate/Up              | 13.214000 |
+| FFN Gate/Up              |  14.000000 | 12.614000 | SwiGLU                   | 11.630000 |
+| SwiGLU                   |   7.000000 |  6.086000 | FFN Down                 |  5.606000 |
+| FFN Down                 |  16.000000 | 14.342000 | FFN output LayerNorm     | 13.214000 |
+| FFN output LayerNorm     |  16.000000 | 14.342000 | LM Head                  | 13.214000 |
+| LM Head                  |   7.812500 |  6.854000 | Final logits             |  0.000000 |
++--------------------------+------------+-----------+--------------------------+-----------+
+
+Summary
++---------------------------------------+-------------+
+| item                                  | latency_us  |
++=======================================+=============+
+| Token embedding                       |  535.310000 |
+| Initial LayerNorm conservative        |   34.376000 |
+| QKV conservative                      |  391.444000 |
+| MHA conservative                      |  110.610250 |
+| Output Projection conservative        |  314.796000 |
+| Post-attention LayerNorm conservative |   34.376000 |
+| FFN conservative                      | 3097.076000 |
+| FFN output LayerNorm conservative     |   34.376000 |
+| LM head conservative                  | 1248.494000 |
+| E2E conservative                      | 5800.858250 |
+| E2E overlap lower bound               | 3593.738250 |
++---------------------------------------+-------------+
+
+Notes
+- Times are in microseconds.
+- BookSim vc_buf_size is fixed to the NoC VC buffer depth; packet_size still represents the payload flit count.
+- Conservative E2E serializes DRAM, NoC, compute, and store within each stage.
+- Token embedding uses a deterministic synthetic random token-id trace over each first-column PE's compact local embedding shard.
+- Every modeled operator writes its output to local 3D DRAM; the consumer reloads that tensor before its NoC/compute phase.
+- Boundary input loads and output stores are serialized around each operator and are not hidden by adjacent operators.
+- Gate/Up, SwiGLU, and Down use separate DRAM boundaries; their intermediate tensors are written and reloaded explicitly.
+- LM head reuses the FFN gate/up-style mapping: final normalized first-row hidden chunks column-broadcast to PE rows, and TP-local vocab shards are reduced horizontally.
+- Overlap timing is boundary input load + max(internal DRAM/NoC/compute pipelines) + boundary output store.

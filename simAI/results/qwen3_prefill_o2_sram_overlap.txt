@@ -1,0 +1,69 @@
+Qwen3 Prefill SRAM Overlap Search (o2, token mapping)
+==================================
+
+Physical SRAM/PE  : 2 MiB (2097152 bytes)
+Usable SRAM/PE    : 1.675 MiB (1756364 bytes)
+Usable model      : 0.90 ratio, 128.0 KiB reserved
+Tile overhead     : 0.015000 us/tile, bank efficiency 0.97
+Peak selected SRAM: 1.658 MiB/PE (QKV fused projection)
+Seq length        : 4096
+EP-local experts  : 32
+Tokens per expert : 256
+SRAM overlap E2E  : 5807.784062 us
+
+Hardware Config
++------------------------------+-----------------------------------------------------------------------+
+| name                         | value                                                                 |
++==============================+=======================================================================+
+| pe_array                     |                                                                 4 x 4 |
+| macs_per_pe                  |                                                                 16384 |
+| sram_capacity                |                                2 MiB/PE physical; 1.675 MiB/PE usable |
+| 3ddram_per_pe                | 8 channels x 16 banks/channel, 256-bit Column I/O, 2 KiB row, 500 MHz |
+| 3ddram_timing                |                          tRCD=14 ns, tRP=14 ns, tCCD=2 ns, tFAW=30 ns |
+| noc_unidirectional_bandwidth |                                                          128.000 GB/s |
+| noc_router_buffer            |          80.000 KiB/router (5 input ports x 8 VCs x 16 flits x 128 B) |
+| noc_total_router_buffer      |                                           1.250 MiB across 16 routers |
++------------------------------+-----------------------------------------------------------------------+
+
+Tile Choices
++------------------------+-------------+---------------------+-------+----------+-------------------+-------------------+----------------+-----------+-------------+-------------------------------------+-------------+------------------+---------------+------------------+------------------+-----------------+---------------------------+------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------+
+| stage                  | latency_us  | tile                | tiles | sram_mib | boundary_read_mib | capacity_read_mib | total_read_mib | write_mib | read_passes | reuse                               | compute_us  | capacity_read_us | input_load_us | tile_pipeline_us | communication_us | output_store_us | bottleneck                | communication_detail                                                                           | note                                                                                                      |
++========================+=============+=====================+=======+==========+===================+===================+================+===========+=============+=====================================+=============+==================+===============+==================+==================+=================+===========================+================================================================================================+===========================================================================================================+
+| QKV fused projection   |  216.203774 | M=48, K=224         |   114 | 1.658203 |          0.000000 |        108.000000 |     108.000000 |  0.125000 |           6 | weight reload per M tile            |  184.320000 |        88.788000 |      0.000000 |       216.203774 |        78.122000 |        0.190000 | tile pipeline             | feature-to-token transpose 78.122000                                                           | feature-to-token transpose; each PE computes complete TP-local Q/K/V columns                              |
+| MHA causal attention   |  201.403741 | M=256, K=512        |    72 | 1.437500 |          0.000000 |         17.000000 |      17.000000 |  1.875000 |    8.500000 | causal K/V prefix rescan            |  167.692500 |        13.991000 |      0.000000 |       174.061741 |        25.640000 |        1.702000 | local K/V rescan pipeline | one-time 16-PE K/V all-gather 25.640000                                                        | query/KV 分块；scores/probs/on-chip softmax 状态不落 DRAM；无历史 KV cache                                |
+| Output projection      |  170.073685 | M=256, K=256, N=512 |    64 | 1.500000 |          0.000000 |         23.000000 |      23.000000 |  0.000000 |           1 | weight 1 pass(es), input 8 pass(es) |  163.840000 |        19.192000 |      0.000000 |       170.073685 |        61.502000 |        0.000000 | tile pipeline             | token-to-feature transpose 61.502000                                                           | token-local projection; output is transposed back to four feature shards                                  |
+| MoE gate/up projection |    5.249553 | M=16, K=256         |    16 | 0.835938 |          0.000000 |          6.000000 |       6.000000 |  0.011719 |           1 | single streamed pass                |    3.840000 |         4.814000 |      0.000000 |         5.113803 |         0.000000 |        0.132000 | tile pipeline             | per-expert internal transfer 0.000000; one-time routed input 155.953000 is reported separately | gate/up 两套 expert weight 按 K tile 双缓冲，SwiGLU input/output tile staged                              |
+| MoE down projection    |    3.333814 | M=16, K=32          |    12 | 0.876953 |          0.011719 |          3.000000 |       3.011719 |  0.125000 |           1 | single streamed pass                |    1.920000 |         2.438000 |      0.138000 |         3.005814 |         0.000000 |        0.190000 | tile pipeline             | per-expert output reduce 0.000000; one-time routed output 122.942000 is reported separately    | down expert weight 按 K tile 双缓冲，输出 tile staged                                                     |
+| LM head                | 4348.349921 | M=16, K=32          |  8192 | 1.450928 |          8.000000 |       4748.000000 |    4756.000000 | 74.187500 |         256 | weight reload per M tile            | 3038.720000 |      3913.728000 |      6.398000 |      4274.133921 |       196.627823 |       67.818000 | tile pipeline             | input column broadcast 196.626000 + vocab row reduce 0.001823                                  | final norm first-row chunks column-broadcast like FFN gate/up; TP-local vocab weight tile resident/stream |
++------------------------+-------------+---------------------+-------+----------+-------------------+-------------------+----------------+-----------+-------------+-------------------------------------+-------------+------------------+---------------+------------------+------------------+-----------------+---------------------------+------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------+
+
+QKV_ATTN_PROJ Fusion DRAM Savings
++-----------------------------------+------------+-------------+--------------+-------------+--------------+-----------+
+| boundary                          | tensor_mib | o1_store_us | o1_reload_us | o2_store_us | o2_reload_us | saved_us  |
++===================================+============+=============+==============+=============+==============+===========+
+| LayerNorm1 -> QKV                 |   8.000000 |    6.950000 |     6.398000 |    0.000000 |     0.000000 | 13.348000 |
+| QKV -> Attention                  |   1.125000 |    1.054000 |     1.050000 |    0.190000 |     0.000000 |  1.914000 |
+| Attention -> Output Projection    |   1.000000 |    0.902000 |     0.854000 |    0.000000 |     0.000000 |  1.756000 |
+| Output Projection -> LayerNorm2   |   8.000000 |    6.950000 |     6.398000 |    0.000000 |     0.000000 | 13.348000 |
+| Total removed internal boundaries |  18.125000 |   15.856000 |    14.700000 |    0.190000 |     0.000000 | 30.366000 |
++-----------------------------------+------------+-------------+--------------+-------------+--------------+-----------+
+
+End-to-End Latency
++-----------------------------+--------------+------------------+------------+-----------+-------------+-------------+
+| metric                      | embedding_us | qkv_attn_proj_us | moe_us     | moe_ln_us | lm_head_us  | e2e_us      |
++=============================+==============+==================+============+===========+=============+=============+
+| o2 no-capacity conservative |   270.698000 |       734.530500 | 729.739000 | 17.606000 | 3324.851823 | 5077.425323 |
+| o2 no-capacity overlap      |   270.698000 |       564.980500 | 534.333000 | 17.472000 | 3112.936000 | 4500.419500 |
+| 2 MiB SRAM tile pipeline    |   270.698000 |       609.467200 | 561.796941 | 17.472000 | 4348.349921 | 5807.784062 |
++-----------------------------+--------------+------------------+------------+-----------+-------------+-------------+
+
+Emb:
+    time_gpu_avg: 270.698
+qkv_attn_proj:
+    time_gpu_avg: 609.4672
+moe:
+    time_gpu_avg: 561.796941
+layernorm_post:
+    time_gpu_avg: 17.472
+logit_time:
+    time_gpu_avg: 4348.349921
